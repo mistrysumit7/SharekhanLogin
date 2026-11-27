@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Change to net9.0 / net10.0 if you prefer; RollForward lets the app run on any newer installed runtime. -->
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SharekhanLogin</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Needed because Sharekhan's token uses AES-GCM with a 16-byte nonce, which System.Security.Cryptography.AesGcm does not support. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
