@@ -27,6 +27,38 @@ internal sealed class OrderPlacer
         _customerId = customerId;
     }
 
+    public static async Task<string?> GetScripCodeAsync(
+    HttpClient http, string apiKey, string accessToken, string exchange, string tradingSymbol,
+    string apiRoot = "https://api.sharekhan.com/skapi/services")
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{apiRoot}/master/{Uri.EscapeDataString(exchange)}");
+        request.Headers.TryAddWithoutValidation("api-key", apiKey);
+        request.Headers.TryAddWithoutValidation("access-token", accessToken);
+
+        using HttpResponseMessage response = await http.SendAsync(request);
+        if (!response.IsSuccessStatusCode)
+        {
+            return null;
+        }
+
+        // Your existing ScripMaster class does the parsing and the symbol search.
+        List<Scrip> scrips = ScripMaster.Parse(await response.Content.ReadAsStringAsync());
+        (List<Scrip> matches, bool exact) = ScripMaster.Search(scrips, tradingSymbol);
+        if (!exact || matches.Count == 0)
+        {
+            return null;                       // symbol not in the master
+        }
+
+        if (matches.Count == 1)
+        {
+            return matches[0].Code;
+        }
+
+        // Same symbol under several series: take the plain equity (EQ) one if it is unambiguous.
+        List<Scrip> eq = matches.Where(s => string.Equals(s.Series, "EQ", StringComparison.OrdinalIgnoreCase)).ToList();
+        return eq.Count == 1 ? eq[0].Code : null;
+    }
+
     /// <summary>Returns true if the order was accepted (or, in dry-run, would have been sent).</summary>
     public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp)
     {
@@ -98,7 +130,7 @@ internal sealed class OrderPlacer
     }
 
     /// <summary>The API can answer HTTP 200 with an error inside the body; look for a failing "status" field.</summary>
-    private static bool ReportsError(string body)
+    internal static bool ReportsError(string body)
     {
         try
         {

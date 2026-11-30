@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using SharekhanLogin;
 
-Console.WriteLine("Sharekhan API: login, current positions and live NSE prices");
+Console.WriteLine("Sharekhan API: login, current positions, mirrored into a second account");
 Console.WriteLine("===========================================================");
 
 // ---- Static settings: API key, Secure Key, customer ID and friends -----------------------------------
@@ -31,12 +31,42 @@ if (customerId.Length == 0)
     }
 }
 
+// ---- Second account (receives the mirrored trades): ApiKey + AccessToken come from Sumit.json ---------
+FollowerAccount follower;
+try
+{
+    follower = FollowerAccount.Load();
+}
+catch (Exception ex) when (ex is InvalidOperationException or IOException)
+{
+    Console.Error.WriteLine($"Second account (Sumit.json): {ex.Message}");
+    return 1;
+}
+
+if (follower.CustomerId.Length == 0)
+{
+    Console.Write("Sumit.json has no CustomerId. Enter the SECOND account's Sharekhan customer ID: ");
+    follower.CustomerId = Console.ReadLine()?.Trim() ?? "";
+    if (follower.CustomerId.Length == 0)
+    {
+        Console.Error.WriteLine("The second account's customer ID is required to mirror trades. Add CustomerId to Sumit.json.");
+        return 1;
+    }
+}
+
 Console.WriteLine($"API key     : {ConsoleHelpers.Mask(options.ApiKey)}");
 Console.WriteLine($"Customer ID : {ConsoleHelpers.Mask(customerId)}");
 Console.WriteLine($"Version id  : {(options.VersionId?.ToString() ?? "(none)")}");
 Console.WriteLine($"Vendor key  : {(options.VendorKey is null ? "(none - customer login)" : "set")}");
 Console.WriteLine($"Redirect URL: {options.RedirectUri}");
 Console.WriteLine($"Stream      : {options.StreamFeed} for {(options.StreamSymbols ?? "(asked after login)")}");
+Console.WriteLine(
+    $"Mirror to   : customer {ConsoleHelpers.Mask(follower.CustomerId)}, API key {ConsoleHelpers.Mask(follower.ApiKey)}, " +
+    (follower.DryRun ? "DRY RUN (orders are only printed)" : "LIVE (orders will be sent)"));
+Console.WriteLine(
+    follower.TokenExpiry is { } expiry
+        ? $"2nd token    : {(follower.IsTokenExpired ? "EXPIRED" : "valid")} until {expiry.ToLocalTime():yyyy-MM-dd HH:mm}"
+        : "2nd token    : expiry unknown");
 
 if (options.VersionId is not null and not 1005 and not 1006)
 {
@@ -115,15 +145,14 @@ try
         Console.Error.WriteLine("Sharekhan rejected the positions request (see the response above).");
         exitCode = 2;
     }
-
-    // ---- Live prices for any NSE stock over the WebSocket --------------------------------------------
-    if (options.Strategy.Enabled)
-    {
-        await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId);
-    }
     else
     {
-        await StreamFlow.RunAsync(options, api, FinalAccessToken);
+        // ---- Any open position in this account is repeated in the second account ----------------------
+        int mirrorCode = await PositionMirror.RunAsync(positions.Body, follower, customerId, FinalAccessToken ?? string.Empty);
+        if (mirrorCode != 0)
+        {
+            exitCode = mirrorCode;
+        }
     }
 
     return exitCode;
