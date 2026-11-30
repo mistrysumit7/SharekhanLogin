@@ -1,9 +1,10 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using SharekhanLogin;
 
-Console.WriteLine("Sharekhan API: login, current positions, mirrored into a second account");
-Console.WriteLine("===========================================================");
+Console.WriteLine("Sharekhan API: login, watch positions every 2 s, copy new trades into a second account");
+Console.WriteLine("=======================================================================================");
 
 // ---- Static settings: API key, Secure Key, customer ID and friends -----------------------------------
 SharekhanOptions options;
@@ -114,48 +115,154 @@ try
         FinalAccessToken = accessToken;
     }
     else
-    { 
+    {
         FinalAccessToken = options.AccessToken;
     }
 
-       // Console.WriteLine($"Logged in. Access token received ({ConsoleHelpers.Mask(FinalAccessToken)}..., read from '{tokenPath}').");
+    // Console.WriteLine($"Logged in. Access token received ({ConsoleHelpers.Mask(FinalAccessToken)}..., read from '{tokenPath}').");
     if (options.PrintAccessToken)
     {
         Console.WriteLine($"Access token: {FinalAccessToken}");
     }
 
-    // ---- Pull the account's current positions --------------------------------------------------------
+    // ---- Watch the main account: every poll copies whatever is new into the second account -----------
+    var pollInterval = TimeSpan.FromSeconds(2);
+    var minimumGap = TimeSpan.FromMilliseconds(250); // never hammer the API if a poll is slow
+
     Console.WriteLine();
-    Console.WriteLine($"Step 4 - fetching positions for customer {ConsoleHelpers.Mask(customerId)}...");
-    var api = new SharekhanApiClient(options, http, FinalAccessToken);
-    ApiResult positions = await api.GetPositionsAsync(customerId);
+    Console.WriteLine(
+        $"Step 4 - watching positions for customer {ConsoleHelpers.Mask(customerId)} " +
+        $"every {pollInterval.TotalSeconds:0.#} s. Press Ctrl+C to stop.");
 
-    Console.WriteLine($"HTTP {positions.StatusCode}");
-    int? count = ConsoleHelpers.CountRecords(positions.Body);
-    if (count.HasValue)
+    PositionMirror mirror;
+    try
     {
-        Console.WriteLine($"{count.Value} record(s) returned.");
+        mirror = new PositionMirror(follower, customerId, FinalAccessToken ?? string.Empty);
     }
-    Console.WriteLine(ConsoleHelpers.PrettyJson(positions.Body));
+    catch (Exception ex) when (ex is InvalidOperationException or FormatException or IOException or JsonException)
+    {
+        Console.Error.WriteLine($"Can't start mirroring: {ex.Message}");
+        return 4;
+    }
 
-    int exitCode = 0;
-    if (!positions.IsSuccess)
+    Console.WriteLine($"Ledger      : {mirror.LedgerSummary}");
+
+    // The shared client above allows 60 s for the big scrip master download; a poll every 2 s needs a short
+    // timeout, otherwise one hung request would blind the watcher for a minute.
+    using var pollHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+    var api = new SharekhanApiClient(options, pollHttp, FinalAccessToken);
+
+    using var stop = new CancellationTokenSource();
+    ConsoleCancelEventHandler onCancel = (_, args) =>
     {
-        // The access token is valid, so live prices can still work; remember the failure for the exit code.
-        Console.Error.WriteLine("Sharekhan rejected the positions request (see the response above).");
-        exitCode = 2;
-    }
-    else
+        args.Cancel = true; // let an order that is in flight finish, then leave the loop
+        stop.Cancel();
+    };
+    Console.CancelKeyPress += onCancel;
+
+    int pollNumber = 0, failedPolls = 0, ordersPlaced = 0, ordersFailed = 0;
+    DateTime lastHeartbeat = DateTime.UtcNow;
+
+    void PollFailed(string why)
     {
-        // ---- Any open position in this account is repeated in the second account ----------------------
-        int mirrorCode = await PositionMirror.RunAsync(positions.Body, follower, customerId, FinalAccessToken ?? string.Empty);
-        if (mirrorCode != 0)
+        failedPolls++;
+        if (failedPolls == 1 || failedPolls % 30 == 0)
         {
-            exitCode = mirrorCode;
+            Console.Error.WriteLine($"[{PositionMirror.Stamp()}] Position poll failed ({failedPolls} in a row): {why}");
         }
     }
 
-    return exitCode;
+    static string Shorten(string? text) =>
+        string.IsNullOrEmpty(text) ? "(empty)" : text.Length <= 200 ? text : text[..200] + "...";
+
+    try
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            var tick = Stopwatch.StartNew();
+
+            try
+            {
+                ApiResult positions = await api.GetPositionsAsync(customerId);
+
+                if (positions.StatusCode == 401)
+                {
+                    Console.Error.WriteLine(
+                        $"[{PositionMirror.Stamp()}] Sharekhan rejected the access token (HTTP 401). " +
+                        "Sign in again to get a new one. Stopping.");
+                    return 2;
+                }
+
+                if (!positions.IsSuccess)
+                {
+                    PollFailed($"HTTP {positions.StatusCode}: {Shorten(positions.Body)}");
+                }
+                else
+                {
+                    if (failedPolls > 0)
+                    {
+                        Console.WriteLine($"[{PositionMirror.Stamp()}] Position poll works again after {failedPolls} failure(s).");
+                        failedPolls = 0;
+                    }
+
+                    if (pollNumber++ == 0)
+                    {
+                        // Full response once, so the field names can be checked; after that only changes are printed.
+                        Console.WriteLine($"HTTP {positions.StatusCode}");
+                        int? recordCount = ConsoleHelpers.CountRecords(positions.Body);
+                        if (recordCount.HasValue)
+                        {
+                            Console.WriteLine($"{recordCount.Value} record(s) returned.");
+                        }
+                        Console.WriteLine(ConsoleHelpers.PrettyJson(positions.Body));
+                    }
+
+                    // ---- Only what is new since the ledger was last updated is repeated in the second account ----
+                    SyncReport report = await mirror.SyncAsync(positions.Body, stop.Token);
+                    ordersPlaced += report.Placed;
+                    ordersFailed += report.Failed;
+                }
+            }
+            catch (HttpRequestException ex)
+            {
+                PollFailed(ex.Message);
+            }
+            catch (TaskCanceledException) when (!stop.IsCancellationRequested)
+            {
+                PollFailed("the request timed out.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                PollFailed($"{ex.GetType().Name}: {ex.Message}");
+            }
+
+            if (failedPolls == 0 && DateTime.UtcNow - lastHeartbeat >= TimeSpan.FromSeconds(60))
+            {
+                lastHeartbeat = DateTime.UtcNow;
+                Console.WriteLine(
+                    $"[{PositionMirror.Stamp()}] watching: {mirror.OpenCount} open in the main account, " +
+                    $"{mirror.TrackedCount} in the ledger, {ordersPlaced} order(s) " +
+                    $"{(follower.DryRun ? "simulated" : "placed")}, {ordersFailed} failed so far.");
+            }
+
+            TimeSpan wait = pollInterval - tick.Elapsed;
+            await Task.Delay(wait < minimumGap ? minimumGap : wait, stop.Token);
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // Ctrl+C: fall through to the summary.
+    }
+    finally
+    {
+        Console.CancelKeyPress -= onCancel;
+        mirror.Dispose();
+    }
+
+    Console.WriteLine();
+    Console.WriteLine(
+        $"Stopped. {ordersPlaced} order(s) {(follower.DryRun ? "simulated" : "placed")}, {ordersFailed} failed.");
+    return ordersFailed > 0 ? 4 : 0;
 }
 catch (Exception ex) when (ex is FormatException or CryptographicException or InvalidOperationException)
 {
