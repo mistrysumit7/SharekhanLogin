@@ -67,6 +67,9 @@ public sealed class SharekhanOptions
     /// <summary>NIFTY options strategy settings (the "Strategy" object inside the "Sharekhan" section).</summary>
     public StrategySettings Strategy { get; set; } = new();
 
+    /// <summary>Optional: mirror every buy/sell placed on Sharekhan into a Zerodha (Kite) account.</summary>
+    public ZerodhaSettings Zerodha { get; set; } = new();
+
     public bool HasCustomerId => !IsMissing(CustomerId);
 
     private const string DefaultRedirectUri = "http://localhost:5000/callback";
@@ -121,12 +124,25 @@ public sealed class SharekhanOptions
 
         options.Strategy ??= new StrategySettings();
 
+        options.Zerodha ??= new ZerodhaSettings();
+        options.Zerodha.ApiKey = (options.Zerodha.ApiKey ?? "").Trim();
+        options.Zerodha.ApiSecret = (options.Zerodha.ApiSecret ?? "").Trim();
+        options.Zerodha.AccessToken = string.IsNullOrWhiteSpace(options.Zerodha.AccessToken) ? null : options.Zerodha.AccessToken.Trim();
+        options.Zerodha.Product = (options.Zerodha.Product ?? "").Trim().ToUpperInvariant();
+        options.Zerodha.OrderType = (options.Zerodha.OrderType ?? "").Trim().ToUpperInvariant();
+
         return options;
     }
 
     /// <summary>Throws InvalidOperationException with a readable message if the settings can't work.</summary>
     public void Validate()
     {
+        string? zerodhaProblem = Zerodha.Validate();
+        if (zerodhaProblem is not null)
+        {
+            throw new InvalidOperationException(zerodhaProblem);
+        }
+
         if (IsMissing(ApiKey))
         {
             throw new InvalidOperationException(
@@ -153,6 +169,8 @@ public sealed class SharekhanOptions
 
     private static void ApplyEnvironmentOverrides(SharekhanOptions options)
     {
+        options.Zerodha ??= new ZerodhaSettings();
+
         string? apiKey = Env("SHAREKHAN_API_KEY");
         if (apiKey != null) options.ApiKey = apiKey;
 
@@ -176,6 +194,15 @@ public sealed class SharekhanOptions
 
         string? versionId = Env("SHAREKHAN_VERSION_ID");
         if (versionId != null && int.TryParse(versionId, out int parsedVersion)) options.VersionId = parsedVersion;
+
+        string? zerodhaKey = Env("ZERODHA_API_KEY");
+        if (zerodhaKey != null) options.Zerodha.ApiKey = zerodhaKey;
+
+        string? zerodhaSecret = Env("ZERODHA_API_SECRET");
+        if (zerodhaSecret != null) options.Zerodha.ApiSecret = zerodhaSecret;
+
+        string? zerodhaToken = Env("ZERODHA_ACCESS_TOKEN");
+        if (zerodhaToken != null) options.Zerodha.AccessToken = zerodhaToken;
 
         string? state = Env("SHAREKHAN_STATE");
         if (state != null && int.TryParse(state, out int parsedState)) options.State = parsedState;

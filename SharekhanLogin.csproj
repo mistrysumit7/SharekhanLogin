@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -13,6 +13,7 @@
   <ItemGroup>
     <!-- Needed because Sharekhan's token uses AES-GCM with a 16-byte nonce, which System.Security.Cryptography.AesGcm does not support. -->
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    <PackageReference Include="Tech.Zerodha.KiteConnect" Version="4.3.0" />
   </ItemGroup>
 
   <ItemGroup>

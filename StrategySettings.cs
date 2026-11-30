@@ -28,7 +28,7 @@ public sealed class StrategySettings
     /// <summary>Sell (square off) at or below this level while in the position.</summary>
     public decimal StopPrice { get; set; } = 80;
 
-    public int Lots { get; set; } = 2;//Only change this
+    public int Lots { get; set; } = 1;//Only change this
 
     /// <summary>Contracts per lot. Check the current NIFTY lot size; NSE revises it from time to time.</summary>
     public int LotSize { get; set; } = 65;

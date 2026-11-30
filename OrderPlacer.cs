@@ -7,6 +7,7 @@ namespace SharekhanLogin;
 /// Builds and sends buy/sell orders for an option contract. In DryRun mode (the default) the payload is only printed.
 /// The field names follow Sharekhan's cash-order sample plus the derivative fields; confirm them against the
 /// current order documentation before turning DryRun off.
+/// When a <see cref="ZerodhaMirror"/> is supplied, every order Sharekhan accepts is repeated in the Zerodha account.
 /// </summary>
 internal sealed class OrderPlacer
 {
@@ -19,51 +20,69 @@ internal sealed class OrderPlacer
     private readonly SharekhanApiClient _api;
     private readonly StrategySettings _settings;
     private readonly string _customerId;
+    private readonly ZerodhaMirror? _mirror;
 
-    public OrderPlacer(SharekhanApiClient api, StrategySettings settings, string customerId)
+    public OrderPlacer(SharekhanApiClient api, StrategySettings settings, string customerId, ZerodhaMirror? mirror = null)
     {
         _api = api;
         _settings = settings;
         _customerId = customerId;
+        _mirror = mirror;
     }
 
     /// <summary>Returns true if the order was accepted (or, in dry-run, would have been sent).</summary>
     public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp)
     {
         Dictionary<string, object> body = Build(buy, contract, ltp);
+        bool accepted;
 
         if (_settings.DryRun)
         {
             Console.WriteLine($"[DRY RUN] would send {(buy ? "BUY" : "SELL")} order:");
             Console.WriteLine(JsonSerializer.Serialize(body, Pretty));
-            return true;
+            accepted = true;
+        }
+        else
+        {
+            try
+            {
+                ApiResult result = await _api.PlaceOrderAsync(body);
+                Console.WriteLine($"Order response (HTTP {result.StatusCode}):");
+                Console.WriteLine(ConsoleHelpers.PrettyJson(result.Body));
+                accepted = result.IsSuccess && !ReportsError(result.Body);
+            }
+            catch (HttpRequestException ex)
+            {
+                Console.Error.WriteLine($"Network error while placing the order: {ex.Message}");
+                return false;
+            }
+            catch (TaskCanceledException)
+            {
+                Console.Error.WriteLine("Placing the order timed out. Check your order book before doing anything else.");
+                return false;
+            }
         }
 
-        try
+        // Mirror only what Sharekhan accepted, so Zerodha never gets a trade Sharekhan did not take. The mirror
+        // reports its own failures and never throws, so it cannot change the result returned to the strategy.
+        if (accepted && _mirror is not null)
         {
-            ApiResult result = await _api.PlaceOrderAsync(body);
-            Console.WriteLine($"Order response (HTTP {result.StatusCode}):");
-            Console.WriteLine(ConsoleHelpers.PrettyJson(result.Body));
-            return result.IsSuccess && !ReportsError(result.Body);
+            await _mirror.MirrorAsync(buy, contract, LimitPrice(buy, ltp));
         }
-        catch (HttpRequestException ex)
-        {
-            Console.Error.WriteLine($"Network error while placing the order: {ex.Message}");
-            return false;
-        }
-        catch (TaskCanceledException)
-        {
-            Console.Error.WriteLine("Placing the order timed out. Check your order book before doing anything else.");
-            return false;
-        }
+
+        return accepted;
+    }
+
+    /// <summary>Marketable limit price: through the market by LimitBuffer, on the 0.05 tick grid.</summary>
+    private decimal LimitPrice(bool buy, decimal ltp)
+    {
+        decimal raw = buy ? ltp + _settings.LimitBuffer : ltp - _settings.LimitBuffer;
+        return Math.Max(0.05m, Math.Round(raw / 0.05m) * 0.05m);
     }
 
     private Dictionary<string, object> Build(bool buy, OptionContract contract, decimal ltp)
     {
-        // Marketable limit price: through the market by LimitBuffer, on the 0.05 tick grid.
-        decimal raw = buy ? ltp + _settings.LimitBuffer : ltp - _settings.LimitBuffer;
-        decimal price = Math.Max(0.05m, Math.Round(raw / 0.05m) * 0.05m);
-        //price = price - 1;
+        decimal price = LimitPrice(buy, ltp);
         _ = int.TryParse(contract.Code, out int scripCode);
 
         var body = new Dictionary<string, object>

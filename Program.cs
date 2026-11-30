@@ -84,42 +84,55 @@ try
         FinalAccessToken = accessToken;
     }
     else
-    { 
+    {
         FinalAccessToken = options.AccessToken;
     }
 
-       // Console.WriteLine($"Logged in. Access token received ({ConsoleHelpers.Mask(FinalAccessToken)}..., read from '{tokenPath}').");
+    // Console.WriteLine($"Logged in. Access token received ({ConsoleHelpers.Mask(FinalAccessToken)}..., read from '{tokenPath}').");
     if (options.PrintAccessToken)
     {
         Console.WriteLine($"Access token: {FinalAccessToken}");
     }
 
-    // ---- Pull the account's current positions --------------------------------------------------------
-    Console.WriteLine();
-    Console.WriteLine($"Step 4 - fetching positions for customer {ConsoleHelpers.Mask(customerId)}...");
+    //// ---- Pull the account's current positions --------------------------------------------------------
+    //Console.WriteLine();
+    //Console.WriteLine($"Step 4 - fetching positions for customer {ConsoleHelpers.Mask(customerId)}...");
     var api = new SharekhanApiClient(options, http, FinalAccessToken);
-    ApiResult positions = await api.GetPositionsAsync(customerId);
+    //ApiResult positions = await api.GetPositionsAsync(customerId);
 
-    Console.WriteLine($"HTTP {positions.StatusCode}");
-    int? count = ConsoleHelpers.CountRecords(positions.Body);
-    if (count.HasValue)
-    {
-        Console.WriteLine($"{count.Value} record(s) returned.");
-    }
-    Console.WriteLine(ConsoleHelpers.PrettyJson(positions.Body));
+    //Console.WriteLine($"HTTP {positions.StatusCode}");
+    //int? count = ConsoleHelpers.CountRecords(positions.Body);
+    //if (count.HasValue)
+    //{
+    //    Console.WriteLine($"{count.Value} record(s) returned.");
+    //}
+    //Console.WriteLine(ConsoleHelpers.PrettyJson(positions.Body));
 
     int exitCode = 0;
-    if (!positions.IsSuccess)
-    {
-        // The access token is valid, so live prices can still work; remember the failure for the exit code.
-        Console.Error.WriteLine("Sharekhan rejected the positions request (see the response above).");
-        exitCode = 2;
-    }
+    //if (!positions.IsSuccess)
+    //{
+    //    // The access token is valid, so live prices can still work; remember the failure for the exit code.
+    //    Console.Error.WriteLine("Sharekhan rejected the positions request (see the response above).");
+    //    exitCode = 2;
+    //}
 
     // ---- Live prices for any NSE stock over the WebSocket --------------------------------------------
+    // ---- Optional: mirror every Sharekhan buy/sell into a Zerodha account ---------------------------------
+    ZerodhaMirror? mirror = null;
+    if (options.Strategy.Enabled && options.Zerodha.Enabled)
+    {
+        mirror = await ZerodhaMirror.CreateAsync(options);
+        if (mirror is null)
+        {
+            Console.Error.WriteLine("Zerodha mirroring is turned on but could not be set up, so nothing was started. " +
+                                    "Fix the problem above, or set Zerodha:Enabled to false to trade on Sharekhan only.");
+            return 1;
+        }
+    }
+
     if (options.Strategy.Enabled)
     {
-        await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId);
+        await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId, mirror);
     }
     else
     {

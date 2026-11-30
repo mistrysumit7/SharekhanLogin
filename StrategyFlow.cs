@@ -19,7 +19,8 @@ internal static class StrategyFlow
     private const int LargeSubscription = 400;
 
     public static async Task RunAsync(
-        SharekhanOptions options, SharekhanApiClient api, string accessToken, string customerId)
+        SharekhanOptions options, SharekhanApiClient api, string accessToken, string customerId,
+        ZerodhaMirror? mirror = null)
     {
         StrategySettings s = options.Strategy;
 
@@ -36,6 +37,10 @@ internal static class StrategyFlow
         Console.WriteLine($"  Enter  : buy the first one that rises to {s.EntryPrice}");
         Console.WriteLine($"  Exit   : sell at {s.TargetPrice}, or at {s.StopPrice} if it falls that far first");
         Console.WriteLine($"  Size   : {s.Lots} lot(s) x {s.LotSize} = {s.Lots * s.LotSize} qty");
+        if (mirror is not null)
+        {
+            Console.WriteLine($"  Mirror : {mirror.Describe()}");
+        }
 
         if (!s.DryRun)
         {
@@ -82,7 +87,7 @@ internal static class StrategyFlow
                 return;
             }
 
-            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts);
+            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts, mirror);
         }
         catch (InvalidOperationException ex)
         {
@@ -281,12 +286,13 @@ internal static class StrategyFlow
         string customerId,
         List<OptionContract> chosen,
         Dictionary<string, decimal> startPrices,
-        CancellationTokenSource userCts)
+        CancellationTokenSource userCts,
+        ZerodhaMirror? mirror)
     {
         StrategySettings s = options.Strategy;
         Dictionary<string, OptionContract> byCode = chosen.ToDictionary(c => c.Code);
         var engine = new StrategyEngine(s, startPrices);
-        var orders = new OrderPlacer(api, s, customerId);
+        var orders = new OrderPlacer(api, s, customerId, mirror);
         var channel = Channel.CreateUnbounded<(string Code, decimal Ltp)>();
         long lastTickTicks = DateTime.UtcNow.Ticks;
         DateTime lastWarning = DateTime.MinValue;
@@ -437,7 +443,7 @@ internal static class StrategyFlow
                 if (caughtUp && (!lastShown.TryGetValue(code, out decimal shown) || shown != ltp))
                 {
                     lastShown[code] = ltp;
-                    Console.WriteLine($"{DateTime.Now:HH:mm:ss}  {contract.TradingSymbol,-26}  {contract.Strike}  { contract.Type }  LTP {ltp}");
+                    Console.WriteLine($"{DateTime.Now:HH:mm:ss}  {contract.TradingSymbol,-26}  {contract.Strike}  {contract.Type}  LTP {ltp}");
                 }
 
                 Decision decision = engine.OnTick(code, ltp);
@@ -466,7 +472,7 @@ internal static class StrategyFlow
                             ? $"target {s.TargetPrice} reached"
                             : $"stop {s.StopPrice} hit";
                         Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. Selling.");
-                        if (await orders.PlaceAsync(false, contract, ltp >= s.TargetPrice ? s.TargetPrice : s.StopPrice ))
+                        if (await orders.PlaceAsync(false, contract, ltp >= s.TargetPrice ? s.TargetPrice : s.StopPrice))
                         {
                             engine.Finish();
                             Console.WriteLine("Exit order sent. Strategy complete.");
