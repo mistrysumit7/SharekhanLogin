@@ -9,24 +9,31 @@ public sealed class StrategySettings
     /// <summary>When true (the default) no order is sent; the order that WOULD be sent is printed instead.</summary>
     public bool DryRun { get; set; } = false;
 
+    /// <summary>
+    /// When false, no order is sent to Sharekhan. The strategy still runs on Sharekhan's (or Zerodha's) prices and
+    /// every entry and exit is placed in the Zerodha account only, so Zerodha mirroring must be on. The Zerodha
+    /// order is then the strategy's own order: if it fails, the strategy reacts as it would to a failed Sharekhan order.
+    /// </summary>
+    public bool PlaceSharekhanOrders { get; set; } = false;
+
     public string Underlying { get; set; } = "NIFTY";
 
     /// <summary>Candidate premium band: pick the CE and the PE whose price is inside it (closest to the middle).</summary>
-    public decimal PickMin { get; set; } = 100m;
-    public decimal PickMax { get; set; } = 130m;
+    public decimal PickMin { get; set; } = 200m;
+    public decimal PickMax { get; set; } = 230m;
 
     /// <summary>Optional strike window, to limit how many instruments are subscribed during the scan.</summary>
     public int? StrikeFrom { get; set; } = 25000;
     public int? StrikeTo { get; set; } = 27000;
 
     /// <summary>Buy when a picked option's price crosses up through this level.</summary>
-    public decimal EntryPrice { get; set; } = 127m;
+    public decimal EntryPrice { get; set; } = 226m;
 
     /// <summary>Sell (take profit) at or above this level.</summary>
-    public decimal TargetPrice { get; set; } = 132;
+    public decimal TargetPrice { get; set; } = 231;
 
     /// <summary>Sell (square off) at or below this level while in the position.</summary>
-    public decimal StopPrice { get; set; } = 80;
+    public decimal StopPrice { get; set; } = 180;
 
     public int Lots { get; set; } = 1;//Only change this
 

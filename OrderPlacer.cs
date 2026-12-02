@@ -8,6 +8,7 @@ namespace SharekhanLogin;
 /// The field names follow Sharekhan's cash-order sample plus the derivative fields; confirm them against the
 /// current order documentation before turning DryRun off.
 /// When a <see cref="ZerodhaMirror"/> is supplied, every order Sharekhan accepts is repeated in the Zerodha account.
+/// With PlaceSharekhanOrders = false nothing is sent to Sharekhan and the Zerodha order is the only one.
 /// </summary>
 internal sealed class OrderPlacer
 {
@@ -33,6 +34,19 @@ internal sealed class OrderPlacer
     /// <summary>Returns true if the order was accepted (or, in dry-run, would have been sent).</summary>
     public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp)
     {
+        if (!_settings.PlaceSharekhanOrders)
+        {
+            // Zerodha only: its order is the strategy's order, so its result is the result.
+            if (_mirror is null)
+            {
+                Console.Error.WriteLine("PlaceSharekhanOrders is false but there is no Zerodha mirror, so no order was sent.");
+                return false;
+            }
+
+            Console.WriteLine($"Sharekhan order skipped (PlaceSharekhanOrders is false): {(buy ? "BUY" : "SELL")} {contract.TradingSymbol}.");
+            return await _mirror.MirrorAsync(buy, contract, LimitPrice(buy, ltp));
+        }
+
         Dictionary<string, object> body = Build(buy, contract, ltp);
         bool accepted;
 

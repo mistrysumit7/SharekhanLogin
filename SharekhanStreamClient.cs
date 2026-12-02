@@ -16,8 +16,6 @@ public sealed class SharekhanStreamClient
 {
     public const string StreamUrl = "wss://stream.sharekhan.com/skstream/api/stream";
 
-    private const int MaxReconnectAttempts = 5;
-
     private readonly SharekhanOptions _options;
     private readonly string _accessToken;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -29,6 +27,13 @@ public sealed class SharekhanStreamClient
         _options = options;
         _accessToken = accessToken;
     }
+
+    /// <summary>
+    /// How many times in a row a failed or dropped connection is retried before <see cref="RunAsync"/> gives up and
+    /// throws. A connection that delivered data starts the count again. The strategy lowers this when a Zerodha
+    /// price feed is available, so the switch to Zerodha happens within seconds.
+    /// </summary>
+    public int MaxReconnectAttempts { get; init; } = 5;
 
     /// <summary>Messages received over the lifetime of this client (heartbeat replies included).</summary>
     public int MessagesReceived => Volatile.Read(ref _messagesReceived);
@@ -60,13 +65,27 @@ public sealed class SharekhanStreamClient
                     onStatus("Connection closed by the server.");
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
+                                       ex is OperationCanceledException or WebSocketException or IOException or HttpRequestException)
             {
+                // We stopped the stream ourselves (scan window over, buy placed, Ctrl+C). Depending on the runtime, aborting a
+                // pending read surfaces as an IOException ("The I/O operation has been aborted because of either a thread
+                // exit or an application request") instead of an OperationCanceledException, so it is a normal stop here.
                 break;
             }
             catch (Exception ex) when (ex is WebSocketException or IOException or HttpRequestException)
             {
-                onStatus($"Connection problem: {ex.Message}");
+                onStatus($"Connection problem: {Describe(ex)}");
+                if (MessagesReceived == messagesBefore)
+                {
+                    onStatus("No data arrived on this connection before it dropped. That usually means the access token is " +
+                             "expired or invalid, or another session (a second copy of this app, a script) is already using the stream.");
+                }
+            }
+            catch (Exception ex)
+            {
+                onStatus($"Connection problem: {Describe(ex)}");
+                consecutiveFailures = 2;
             }
 
             if (cancellationToken.IsCancellationRequested)
@@ -105,6 +124,18 @@ public sealed class SharekhanStreamClient
     /// <summary>The JSON text sent to the socket, e.g. {"action":"feed","key":["ltp"],"value":["NC22"]}.</summary>
     internal static string BuildMessage(string action, string key, string value) =>
         JsonSerializer.Serialize(new { action, key = new[] { key }, value = new[] { value } });
+
+    /// <summary>The exception and everything nested inside it, e.g. WebSocketException: ... &lt;- IOException: ... &lt;- SocketException: ...</summary>
+    private static string Describe(Exception ex)
+    {
+        var parts = new List<string> { $"{ex.GetType().Name}: {ex.Message}" };
+        for (Exception? inner = ex.InnerException; inner is not null; inner = inner.InnerException)
+        {
+            parts.Add($"{inner.GetType().Name}: {inner.Message}");
+        }
+
+        return string.Join(" <- ", parts);
+    }
 
     private async Task RunConnectionAsync(
         IReadOnlyList<string> instrumentKeys,
@@ -194,32 +225,92 @@ public sealed class SharekhanStreamClient
         byte[] buffer = new byte[16 * 1024];
         using var message = new MemoryStream();
 
-        while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
+        // Giving ReceiveAsync the caller's token would make the framework abort the socket the moment it is cancelled, and that
+        // abort is what throws "IOException: The I/O operation has been aborted because of either a thread exit or an
+        // application request" inside the pending read (the Visual Studio debugger stops on it even though it is handled).
+        // So the receive runs without a token, and a cancel instead asks the server to close the connection, which ends the
+        // receive normally. If the server does not answer, RequestCloseAsync aborts the socket as a last resort.
+        using var finished = new CancellationTokenSource();
+        CancellationToken finishedToken = finished.Token;
+        using CancellationTokenRegistration stopRequest =
+            cancellationToken.Register(() => _ = RequestCloseAsync(socket, finishedToken));
+
+        try
         {
-            message.SetLength(0);
-            WebSocketReceiveResult result;
-
-            // A single message can arrive in several frames; collect them all.
-            do
+            while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
-                result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
+                message.SetLength(0);
+                WebSocketReceiveResult result;
 
-                if (result.MessageType == WebSocketMessageType.Close)
+                // A single message can arrive in several frames; collect them all.
+                do
                 {
-                    if (socket.State == WebSocketState.CloseReceived)
+                    result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+
+                    if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", CancellationToken.None);
+                        if (socket.State == WebSocketState.CloseReceived)
+                        {
+                            await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", CancellationToken.None);
+                        }
+
+                        return;
                     }
 
-                    return;
+                    message.Write(buffer, 0, result.Count);
                 }
+                while (!result.EndOfMessage);
 
-                message.Write(buffer, 0, result.Count);
+                Interlocked.Increment(ref _messagesReceived);
+                onMessage(Decode(message.GetBuffer(), (int)message.Length, result.MessageType == WebSocketMessageType.Text));
             }
-            while (!result.EndOfMessage);
+        }
+        finally
+        {
+            finished.Cancel(); // tells RequestCloseAsync there is nothing left to wait for
+        }
+    }
 
-            Interlocked.Increment(ref _messagesReceived);
-            onMessage(Decode(message.GetBuffer(), (int)message.Length, result.MessageType == WebSocketMessageType.Text));
+    /// <summary>
+    /// Sends a normal close to the server and gives it a few seconds to answer. The answer ends the receive loop, which
+    /// signals <paramref name="finished"/>. Only if that never happens is the socket aborted.
+    /// </summary>
+    private async Task RequestCloseAsync(ClientWebSocket socket, CancellationToken finished)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(finished);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+
+            await _sendLock.WaitAsync(timeout.Token); // the heartbeat may be sending
+            try
+            {
+                if (socket.State == WebSocketState.Open)
+                {
+                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "client closing", timeout.Token);
+                }
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(3), finished); // waiting for the server's close; cancelled when it arrives
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+        {
+            // Either the receive loop already ended (nothing left to do) or the close could not be sent; decided below.
+        }
+
+        if (!finished.IsCancellationRequested)
+        {
+            try
+            {
+                socket.Abort(); // the server did not answer in time
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

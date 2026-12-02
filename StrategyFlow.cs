@@ -20,14 +20,34 @@ internal static class StrategyFlow
 
     public static async Task RunAsync(
         SharekhanOptions options, SharekhanApiClient api, string accessToken, string customerId,
-        ZerodhaMirror? mirror = null)
+        ZerodhaMirror? mirror = null, ZerodhaTickFeed? tickFeed = null)
     {
         StrategySettings s = options.Strategy;
+
+        // Backup prices from the Zerodha WebSocket, used only if the Sharekhan stream fails.
+        tickFeed ??= mirror?.TickFeed;
 
         string? problem = s.Validate();
         if (problem is not null)
         {
             Console.Error.WriteLine($"Strategy settings problem: {problem}");
+            return;
+        }
+
+        bool zerodhaStream = options.Zerodha.UseZerodhaWebSocket;
+        if (zerodhaStream && tickFeed is null)
+        {
+            Console.Error.WriteLine(
+                "Zerodha settings problem: UseZerodhaWebSocket is true, but the Zerodha WebSocket is not available. " +
+                "Turn Zerodha on (Zerodha:Enabled) so it can sign in, or set UseZerodhaWebSocket to false.");
+            return;
+        }
+
+        if (!s.PlaceSharekhanOrders && mirror is null)
+        {
+            Console.Error.WriteLine(
+                "Strategy settings problem: PlaceSharekhanOrders is false, but Zerodha mirroring is not on, so no order " +
+                "would be sent anywhere. Turn Zerodha on (Zerodha:Enabled), or set PlaceSharekhanOrders to true.");
             return;
         }
 
@@ -37,9 +57,23 @@ internal static class StrategyFlow
         Console.WriteLine($"  Enter  : buy the first one that rises to {s.EntryPrice}");
         Console.WriteLine($"  Exit   : sell at {s.TargetPrice}, or at {s.StopPrice} if it falls that far first");
         Console.WriteLine($"  Size   : {s.Lots} lot(s) x {s.LotSize} = {s.Lots * s.LotSize} qty");
+        if (!s.PlaceSharekhanOrders)
+        {
+            Console.WriteLine("  Orders : Sharekhan orders are OFF (PlaceSharekhanOrders = false); trades go to Zerodha only");
+        }
+
         if (mirror is not null)
         {
-            Console.WriteLine($"  Mirror : {mirror.Describe()}");
+            Console.WriteLine($"  {(s.PlaceSharekhanOrders ? "Mirror" : "Trade ")} : {mirror.Describe()}");
+        }
+
+        if (zerodhaStream)
+        {
+            Console.WriteLine("  Prices : Zerodha WebSocket only (UseZerodhaWebSocket = true); the Sharekhan stream is not opened");
+        }
+        else if (tickFeed is not null)
+        {
+            Console.WriteLine("  Prices : Sharekhan WebSocket; the Zerodha WebSocket takes over if it fails");
         }
 
         if (!s.DryRun)
@@ -69,25 +103,31 @@ internal static class StrategyFlow
         try
         {
             Dictionary<string, decimal> picked = new();
-            List<OptionContract> chosen = await ScanAsync(options, accessToken, contracts, picked, userCts.Token);
+            (List<OptionContract> chosen, bool onZerodha) =
+                await ScanAsync(options, accessToken, contracts, picked, tickFeed, zerodhaStream, userCts.Token);
             if (chosen.Count == 0 || userCts.IsCancellationRequested)
             {
                 return;
             }
 
-            // Let the server release the scan connection before opening the next one (some servers allow only one
-            // connection per access token and close the newer one while the older is still closing).
-            Console.WriteLine("Opening a fresh connection for the picked contracts in 3s...");
-            try
+            // If the prices come from Zerodha (chosen, or because Sharekhan gave none in the scan), the watch starts on
+            // Zerodha straight away. Otherwise let the server release the Sharekhan scan connection before opening the
+            // next one (some servers allow only one connection per access token and close the newer one while the
+            // older is still closing).
+            if (!onZerodha)
             {
-                await Task.Delay(TimeSpan.FromSeconds(3), userCts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
+                Console.WriteLine("Opening a fresh connection for the picked contracts in 3s...");
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), userCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
             }
 
-            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts, mirror);
+            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts, mirror, tickFeed, onZerodha, zerodhaStream);
         }
         catch (InvalidOperationException ex)
         {
@@ -166,12 +206,20 @@ internal static class StrategyFlow
         return contracts;
     }
 
-    /// <summary>Listens to every contract for ScanSeconds and returns the CE and PE nearest the middle of the band.</summary>
-    private static async Task<List<OptionContract>> ScanAsync(
+    /// <summary>
+    /// Listens to every contract for ScanSeconds and returns the CE and PE nearest the middle of the band.
+    /// If the Sharekhan stream fails, or delivers no price at all, and a Zerodha feed exists, the scan is repeated on
+    /// Zerodha's WebSocket. OnZerodha then tells the caller to start watching on Zerodha as well. With
+    /// <paramref name="zerodhaOnly"/> (UseZerodhaWebSocket) the scan is done on Zerodha from the start and Sharekhan's
+    /// stream is never opened.
+    /// </summary>
+    private static async Task<(List<OptionContract> Chosen, bool OnZerodha)> ScanAsync(
         SharekhanOptions options,
         string accessToken,
         List<OptionContract> contracts,
         Dictionary<string, decimal> picked,
+        ZerodhaTickFeed? tickFeed,
+        bool zerodhaOnly,
         CancellationToken userToken)
     {
         StrategySettings s = options.Strategy;
@@ -180,46 +228,127 @@ internal static class StrategyFlow
         int unmatched = 0;
         int received = 0;
         string? firstRaw = null;
+        bool onZerodha = false;
 
         using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(userToken);
         scanCts.CancelAfter(TimeSpan.FromSeconds(s.ScanSeconds));
 
         Console.WriteLine($"Scanning prices for {s.ScanSeconds}s to find premiums in {s.PickMin}-{s.PickMax}...");
 
-        var stream = new SharekhanStreamClient(options, accessToken);
-        await stream.RunAsync(
-            contracts.Select(c => c.Key).ToList(),
-            Feed,
-            message =>
+        string? failure = null;
+
+        if (!zerodhaOnly)
+        {
+            // With a Zerodha backup, give up on Sharekhan sooner, so the switch comes within seconds.
+            var stream = tickFeed is null
+                ? new SharekhanStreamClient(options, accessToken)
+                : new SharekhanStreamClient(options, accessToken)
+                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(scanCts.Token);
+            try
             {
-                if (message.Trim().Equals("pong", StringComparison.OrdinalIgnoreCase))
+                Task running = stream.RunAsync(
+                    contracts.Select(c => c.Key).ToList(),
+                    Feed,
+                    message =>
+                    {
+                        if (message.Trim().Equals("pong", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return;
+                        }
+
+                        Interlocked.Increment(ref received);
+                        firstRaw ??= message;
+
+                        foreach (Tick tick in TickParser.Parse(message))
+                        {
+                            string? code = tick.ResolvedCode;
+                            if (code is not null && byCode.ContainsKey(code))
+                            {
+                                latest[code] = tick.Ltp;
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref unmatched);
+                            }
+                        }
+                    },
+                    OnStatus,
+                    streamCts.Token);
+
+                int silenceSeconds = options.Zerodha.FeedSilenceSeconds;
+                if (tickFeed is not null && silenceSeconds > 0 && silenceSeconds < s.ScanSeconds)
                 {
-                    return;
+                    // Connected but not one price after a few seconds: do not wait out the whole scan for Sharekhan.
+                    await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(silenceSeconds), streamCts.Token));
+                    if (!running.IsCompleted && Volatile.Read(ref received) == 0)
+                    {
+                        failure = $"No prices arrived for {silenceSeconds}s.";
+                        streamCts.Cancel();
+                    }
                 }
 
-                Interlocked.Increment(ref received);
-                firstRaw ??= message;
-
-                foreach (Tick tick in TickParser.Parse(message))
-                {
-                    string? code = tick.ResolvedCode;
-                    if (code is not null && byCode.ContainsKey(code))
-                    {
-                        latest[code] = tick.Ltp;
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref unmatched);
-                    }
-                }
-            },
-            OnStatus,
-            scanCts.Token);
+                await running;
+            }
+            catch (InvalidOperationException ex) when (tickFeed is not null && !userToken.IsCancellationRequested)
+            {
+                failure = ex.Message; // the Sharekhan stream gave up
+            }
+        }
 
         if (userToken.IsCancellationRequested)
         {
             Console.WriteLine("Stopped.");
-            return new List<OptionContract>();
+            return (new List<OptionContract>(), false);
+        }
+
+        if (tickFeed is not null && (zerodhaOnly || failure is not null || received == 0))
+        {
+            onZerodha = true;
+            if (zerodhaOnly)
+            {
+                Console.WriteLine("Scanning with the Zerodha WebSocket (UseZerodhaWebSocket = true)...");
+            }
+            else
+            {
+                Console.Error.WriteLine(failure is not null
+                    ? $"Sharekhan stream failed during the scan: {failure}"
+                    : $"The Sharekhan stream sent no prices in {s.ScanSeconds}s.");
+                Console.WriteLine("Scanning with the Zerodha WebSocket instead...");
+            }
+
+            int zerodhaTicks = 0;
+            using var zerodhaCts = CancellationTokenSource.CreateLinkedTokenSource(userToken);
+
+            // Generous cap while connecting; the real ScanSeconds window starts once Zerodha has been subscribed.
+            zerodhaCts.CancelAfter(TimeSpan.FromSeconds(s.ScanSeconds + 30));
+
+            try
+            {
+                await tickFeed.RunAsync(
+                    contracts,
+                    (code, ltp) =>
+                    {
+                        Interlocked.Increment(ref zerodhaTicks);
+                        latest[code] = ltp;
+                    },
+                    OnBackupStatus,
+                    zerodhaCts.Token,
+                    onSubscribed: () => zerodhaCts.CancelAfter(TimeSpan.FromSeconds(s.ScanSeconds)));
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+            }
+
+            received += zerodhaTicks;
+
+            if (userToken.IsCancellationRequested)
+            {
+                Console.WriteLine("Stopped.");
+                return (new List<OptionContract>(), false);
+            }
         }
 
         Console.WriteLine($"Scan finished: {latest.Count} of {contracts.Count} contracts priced ({received} messages).");
@@ -237,7 +366,7 @@ internal static class StrategyFlow
                 Console.Error.WriteLine("No data received. NSE F&O trades Monday to Friday, 09:15-15:30 IST.");
             }
 
-            return new List<OptionContract>();
+            return (new List<OptionContract>(), onZerodha);
         }
 
         if (unmatched > 0)
@@ -276,7 +405,7 @@ internal static class StrategyFlow
             Console.WriteLine("Nothing qualified. Try again when prices move, or widen the band.");
         }
 
-        return chosen;
+        return (chosen, onZerodha);
     }
 
     private static async Task WatchAsync(
@@ -287,15 +416,28 @@ internal static class StrategyFlow
         List<OptionContract> chosen,
         Dictionary<string, decimal> startPrices,
         CancellationTokenSource userCts,
-        ZerodhaMirror? mirror)
+        ZerodhaMirror? mirror,
+        ZerodhaTickFeed? tickFeed,
+        bool startOnZerodha = false,
+        bool zerodhaChosen = false)
     {
         StrategySettings s = options.Strategy;
         Dictionary<string, OptionContract> byCode = chosen.ToDictionary(c => c.Code);
         var engine = new StrategyEngine(s, startPrices);
         var orders = new OrderPlacer(api, s, customerId, mirror);
-        var channel = Channel.CreateUnbounded<(string Code, decimal Ltp)>();
+        var channel = Channel.CreateUnbounded<(string Code, decimal Ltp, long Seq)>();
+
+        // The number of the newest price queued for each option, so the screen can skip stale prices of an option
+        // without ever skipping the other option.
+        var newestSeq = new ConcurrentDictionary<string, long>();
+        long seq = 0;
         long lastTickTicks = DateTime.UtcNow.Ticks;
         DateTime lastWarning = DateTime.MinValue;
+
+        // Sharekhan messages since its stream was last (re)started, to notice a stream that connects but stays silent.
+        int sharekhanMessages = 0;
+        long sharekhanStartedTicks = DateTime.UtcNow.Ticks;
+        TimeSpan silenceLimit = TimeSpan.FromSeconds(options.Zerodha.FeedSilenceSeconds);
 
         // Set the moment a buy is placed: from then on every other option is ignored, and the stream is re-opened
         // with only that contract.
@@ -304,20 +446,36 @@ internal static class StrategyFlow
 
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(userCts.Token);
 
+        // A price from either broker ends up here, under Sharekhan's scrip code.
+        void OnPrice(string code, decimal ltp)
+        {
+            string? only = Volatile.Read(ref onlyCode[0]);
+
+            if (!byCode.ContainsKey(code) || (only is not null && code != only))
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref lastTickTicks, DateTime.UtcNow.Ticks);
+            long number = Interlocked.Increment(ref seq);
+            newestSeq[code] = number;
+            channel.Writer.TryWrite((code, ltp, number));
+        }
+
         void OnMessage(string message)
         {
+            if (!message.Trim().Equals("pong", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref sharekhanMessages);
+            }
+
             foreach (Tick tick in TickParser.Parse(message))
             {
                 string? code = tick.ResolvedCode;
-                string? only = Volatile.Read(ref onlyCode[0]);
-
-                if (code is null || !byCode.ContainsKey(code) || (only is not null && code != only))
+                if (code is not null)
                 {
-                    continue;
+                    OnPrice(code, tick.Ltp);
                 }
-
-                Interlocked.Exchange(ref lastTickTicks, DateTime.UtcNow.Ticks);
-                channel.Writer.TryWrite((code, tick.Ltp));
             }
         }
 
@@ -327,17 +485,79 @@ internal static class StrategyFlow
             entered.TrySetResult(code);
         }
 
-        Task StartStream(IReadOnlyList<string> keys, CancellationToken token) =>
-            new SharekhanStreamClient(options, accessToken).RunAsync(keys, Feed, OnMessage, OnStatus, token);
+        Task StartStream(IReadOnlyList<string> keys, CancellationToken token)
+        {
+            Interlocked.Exchange(ref sharekhanMessages, 0);
+            Interlocked.Exchange(ref sharekhanStartedTicks, DateTime.UtcNow.Ticks);
+
+            // With a Zerodha backup, give up on Sharekhan sooner, so the switch comes within seconds, not after ~30s.
+            var client = tickFeed is null
+                ? new SharekhanStreamClient(options, accessToken)
+                : new SharekhanStreamClient(options, accessToken)
+                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+
+            return client.RunAsync(keys, Feed, OnMessage, OnStatus, token);
+        }
+
+        // Zerodha was chosen as the price source (UseZerodhaWebSocket): nothing failed, so nothing to report.
+        Task StartChosenZerodha(IReadOnlyList<OptionContract> following, CancellationToken token)
+        {
+            Console.WriteLine($"Streaming prices from the Zerodha WebSocket ({string.Join(", ", following.Select(c => c.TradingSymbol))}).");
+            return tickFeed!.RunAsync(following, OnPrice, OnBackupStatus, token);
+        }
+
+        // Only called when tickFeed is not null. No cause means Sharekhan has already been reported as failed.
+        Task SwitchToBackup(Exception? cause, IReadOnlyList<OptionContract> following, CancellationToken token)
+        {
+            if (cause is not null)
+            {
+                Console.Error.WriteLine($"Sharekhan stream failed: {cause.Message}");
+            }
+
+            Console.WriteLine(
+                $"Switching to the Zerodha WebSocket for prices ({string.Join(", ", following.Select(c => c.TradingSymbol))}). " +
+                "Orders still go through Sharekhan as before.");
+
+            return tickFeed!.RunAsync(following, OnPrice, OnBackupStatus, token);
+        }
 
         CancellationTokenSource streamCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
 
         Console.WriteLine();
         Console.WriteLine("Watching... press Enter (or Ctrl+C) to stop.");
 
-        Task streaming = StartStream(chosen.Select(c => c.Key).ToList(), streamCts.Token);
-        Task consumer = ConsumeAsync(channel.Reader, engine, byCode, orders, s, OnEntered, runCts.Token);
         bool switched = false;
+        bool onBackup = startOnZerodha && tickFeed is not null; // true once prices come from Zerodha instead of Sharekhan
+
+        // Zerodha is the chosen source, or the scan already found Sharekhan unusable: start on Zerodha.
+        Task streaming = onBackup
+            ? (zerodhaChosen
+                ? StartChosenZerodha(chosen.ToArray(), streamCts.Token)
+                : SwitchToBackup(null, chosen.ToArray(), streamCts.Token))
+            : StartStream(chosen.Select(c => c.Key).ToList(), streamCts.Token);
+        Task consumer = ConsumeAsync(channel.Reader, newestSeq, engine, byCode, orders, s, OnEntered, runCts.Token);
+
+        // Hands the price feed over to Zerodha for whatever is being followed right now. Orders, exits and the
+        // mirror are untouched. Only called when tickFeed is not null.
+        async Task FailOverAsync(Exception cause)
+        {
+            OptionContract[] following = switched ? new[] { byCode[entered.Task.Result] } : chosen.ToArray();
+
+            streamCts.Cancel();
+            try
+            {
+                await streaming; // returns normally once cancelled
+            }
+            catch (Exception)
+            {
+                // It had already failed; the cause is known.
+            }
+
+            streamCts.Dispose();
+            streamCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
+            streaming = SwitchToBackup(cause, following, streamCts.Token);
+            onBackup = true;
+        }
 
         ConsoleHelpers.EnterPressed(); // drop any key presses typed earlier
 
@@ -357,9 +577,33 @@ internal static class StrategyFlow
                     OptionContract position = byCode[entered.Task.Result];
                     Console.WriteLine($"Buy placed in {position.TradingSymbol}. Dropping the other option; following {position.Key} only.");
 
+                    if (onBackup)
+                    {
+                        // Prices already come from Zerodha and OnPrice now drops the other option; nothing to reconnect.
+                        continue;
+                    }
+
                     streamCts.Cancel();
-                    await streaming; // returns normally once cancelled
+
+                    Exception? sharekhanFailure = null;
+                    try
+                    {
+                        await streaming; // returns normally once cancelled
+                    }
+                    catch (Exception ex) when (tickFeed is not null)
+                    {
+                        sharekhanFailure = ex; // it had already given up; Zerodha takes over below
+                    }
+
                     streamCts.Dispose();
+
+                    if (sharekhanFailure is not null)
+                    {
+                        streamCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
+                        streaming = SwitchToBackup(sharekhanFailure, new[] { position }, streamCts.Token);
+                        onBackup = true;
+                        continue;
+                    }
 
                     // Give the server a moment to release the old connection before opening the new one.
                     await Task.Delay(TimeSpan.FromSeconds(2), runCts.Token);
@@ -371,7 +615,24 @@ internal static class StrategyFlow
 
                 if (streaming.IsCompleted)
                 {
+                    if (streaming.IsFaulted && !onBackup && tickFeed is not null && !runCts.IsCancellationRequested)
+                    {
+                        // The Sharekhan stream gave up (or crashed): carry on with Zerodha's prices.
+                        await FailOverAsync(streaming.Exception!.GetBaseException());
+                        continue;
+                    }
+
                     break; // stopped by the user, or reconnecting failed (surfaced below)
+                }
+
+                if (!onBackup && tickFeed is not null && silenceLimit > TimeSpan.Zero && !runCts.IsCancellationRequested
+                    && Volatile.Read(ref sharekhanMessages) == 0
+                    && DateTime.UtcNow - new DateTime(Interlocked.Read(ref sharekhanStartedTicks), DateTimeKind.Utc) > silenceLimit)
+                {
+                    // Sharekhan is connected (or trying) but has not delivered a single price: treat it as failed.
+                    await FailOverAsync(new InvalidOperationException(
+                        $"No prices arrived from Sharekhan for {silenceLimit.TotalSeconds:0}s."));
+                    continue;
                 }
 
                 TimeSpan quiet = DateTime.UtcNow - new DateTime(Interlocked.Read(ref lastTickTicks), DateTimeKind.Utc);
@@ -415,7 +676,8 @@ internal static class StrategyFlow
     }
 
     private static async Task ConsumeAsync(
-        ChannelReader<(string Code, decimal Ltp)> reader,
+        ChannelReader<(string Code, decimal Ltp, long Seq)> reader,
+        ConcurrentDictionary<string, long> newestSeq,
         StrategyEngine engine,
         Dictionary<string, OptionContract> byCode,
         OrderPlacer orders,
@@ -427,7 +689,7 @@ internal static class StrategyFlow
 
         try
         {
-            await foreach (var (code, ltp) in reader.ReadAllAsync(cancellationToken))
+            await foreach (var (code, ltp, seq) in reader.ReadAllAsync(cancellationToken))
             {
                 // Once a position is open, ignore anything queued for the other option.
                 if (engine.EntryCode is not null && code != engine.EntryCode)
@@ -439,8 +701,10 @@ internal static class StrategyFlow
 
                 // Every tick is still checked by the engine below; only the printing skips a backlog (for example
                 // while an order request was in flight), so the screen shows the latest price, not old ones.
-                bool caughtUp = !reader.CanCount || reader.Count == 0;
-                if (caughtUp && (!lastShown.TryGetValue(code, out decimal shown) || shown != ltp))
+                // "Latest" is judged per option: prices of the two options often arrive back to back in one message,
+                // and one option's price must never hide the other's.
+                bool newest = !newestSeq.TryGetValue(code, out long latestSeq) || latestSeq == seq;
+                if (newest && (!lastShown.TryGetValue(code, out decimal shown) || shown != ltp))
                 {
                     lastShown[code] = ltp;
                     Console.WriteLine($"{DateTime.Now:HH:mm:ss}  {contract.TradingSymbol,-26}  {contract.Strike}  {contract.Type}  LTP {ltp}");
@@ -500,4 +764,6 @@ internal static class StrategyFlow
     }
 
     private static void OnStatus(string status) => Console.WriteLine($"[stream] {status}");
+
+    private static void OnBackupStatus(string status) => Console.WriteLine($"[zerodha] {status}");
 }

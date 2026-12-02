@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Net;
 using KiteConnect;
 
@@ -15,7 +15,8 @@ namespace SharekhanLogin;
 ///   * A SELL is only sent for a position this run bought on Zerodha, and only for the quantity actually held, so a
 ///     mirror can never open a short option position by itself.
 ///   * On exit, any unfilled part of the mirrored buy order is cancelled first.
-///   * A Zerodha failure is reported loudly but never changes the Sharekhan strategy result.
+///   * A Zerodha failure is reported loudly but never changes the Sharekhan strategy result (unless Sharekhan orders
+///     are switched off with PlaceSharekhanOrders = false; then the Zerodha result is the strategy result).
 /// </summary>
 internal sealed class ZerodhaMirror
 {
@@ -36,7 +37,7 @@ internal sealed class ZerodhaMirror
 
     private ZerodhaMirror(
         Kite kite, ZerodhaSettings settings, string underlying, int lots, bool dryRun,
-        Dictionary<string, Instrument> index)
+        Dictionary<string, Instrument> index, string accessToken)
     {
         _kite = kite;
         _settings = settings;
@@ -44,7 +45,16 @@ internal sealed class ZerodhaMirror
         _lots = lots;
         _dryRun = dryRun;
         _index = index;
+
+        // Backup price feed for the strategy. It reuses this session's access token and the instruments list above,
+        // and connects to Kite's WebSocket only if the Sharekhan stream fails.
+        TickFeed = (settings.FeedFallback || settings.UseZerodhaWebSocket) && accessToken.Length > 0
+            ? new ZerodhaTickFeed(settings.ApiKey, accessToken, contract => Find(contract)?.InstrumentToken)
+            : null;
     }
+
+    /// <summary>Zerodha WebSocket prices for the followed option(s), or null when neither FeedFallback nor UseZerodhaWebSocket is on.</summary>
+    public ZerodhaTickFeed? TickFeed { get; }
 
     public string Describe() =>
         $"Zerodha {(_dryRun ? "DRY RUN" : "LIVE")} - {_lots} lot(s), {_settings.OrderType} {_settings.Product}";
@@ -59,14 +69,32 @@ internal sealed class ZerodhaMirror
 
         try
         {
-            var kite = new Kite(z.ApiKey);
+            IWebProxy? proxy = ZerodhaNetwork.CreateProxy(z.Proxy);
+            var kite = new Kite(z.ApiKey, Proxy: proxy);
+            if (proxy is not null)
+            {
+                Console.WriteLine($"Zerodha: REST calls go through the proxy {ZerodhaNetwork.Label(z.Proxy!)}.");
+            }
+
+            if (z.ForceIPv4)
+            {
+                Console.WriteLine(ZerodhaNetwork.ForceIPv4(kite, proxy)
+                    ? "Zerodha: REST calls use IPv4 only."
+                    : "Zerodha: could not switch the REST calls to IPv4 (unexpected Kite library version); using the default.");
+            }
+
             bool signedIn = false;
+            string activeToken = ""; // the access token this session really uses (the WebSocket needs it too)
 
             if (!string.IsNullOrWhiteSpace(z.AccessToken))
             {
                 kite.SetAccessToken(z.AccessToken);
                 signedIn = await IsSessionValidAsync(kite);
-                if (!signedIn)
+                if (signedIn)
+                {
+                    activeToken = z.AccessToken;
+                }
+                else
                 {
                     Console.WriteLine("Zerodha: the configured access token has expired; signing in again.");
                 }
@@ -87,8 +115,9 @@ internal sealed class ZerodhaMirror
                 }
 
                 kite.SetAccessToken(token);
+                activeToken = token;
             }
-
+            Console.WriteLine("Zerodha: Access Token  : " + activeToken);
             Console.WriteLine("Zerodha: downloading the NFO instruments list...");
             List<Instrument> all = await Task.Run(() => kite.GetInstruments(NfoExchange));
 
@@ -104,7 +133,7 @@ internal sealed class ZerodhaMirror
 
             int lots = z.Lots ?? options.Strategy.Lots;
             bool dryRun = options.Strategy.DryRun || z.DryRun;
-            return new ZerodhaMirror(kite, z, underlying, lots, dryRun, index);
+            return new ZerodhaMirror(kite, z, underlying, lots, dryRun, index, activeToken);
         }
         catch (Exception ex)
         {
@@ -115,20 +144,17 @@ internal sealed class ZerodhaMirror
 
     /// <summary>
     /// Mirrors one Sharekhan order. <paramref name="limitPrice"/> is the same price the Sharekhan order was sent at.
-    /// Never throws: a problem is printed instead.
+    /// Never throws: a problem is printed instead. Returns true when the order was sent (or would have been, in a
+    /// dry run) or when there was nothing to do; false when it was not placed. Only the strategy's Zerodha-only mode
+    /// (PlaceSharekhanOrders = false) looks at the result.
     /// </summary>
-    public async Task MirrorAsync(bool buy, OptionContract contract, decimal limitPrice)
+    public async Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice)
     {
         try
         {
-            if (buy)
-            {
-                await BuyAsync(contract, limitPrice);
-            }
-            else
-            {
-                await SellAsync(limitPrice);
-            }
+            return buy
+                ? await BuyAsync(contract, limitPrice)
+                : await SellAsync(limitPrice);
         }
         catch (Exception ex)
         {
@@ -137,15 +163,17 @@ internal sealed class ZerodhaMirror
             {
                 Console.Error.WriteLine("Check your Zerodha positions and square off manually NOW if needed.");
             }
+
+            return false;
         }
     }
 
-    private async Task BuyAsync(OptionContract contract, decimal limitPrice)
+    private async Task<bool> BuyAsync(OptionContract contract, decimal limitPrice)
     {
         if (_openSymbol is not null)
         {
             Console.Error.WriteLine($"Zerodha: already holding {_openSymbol} from this run; skipping a second buy.");
-            return;
+            return false;
         }
 
         Instrument? instrument = Find(contract);
@@ -154,7 +182,7 @@ internal sealed class ZerodhaMirror
             Console.Error.WriteLine(
                 $"ZERODHA BUY SKIPPED: no Zerodha instrument matches {contract.TradingSymbol} " +
                 $"({_underlying} {contract.Type} {contract.Strike} expiring {contract.Expiry:dd-MMM-yyyy}).");
-            return;
+            return false;
         }
 
         string symbol = instrument.Value.TradingSymbol;
@@ -174,16 +202,17 @@ internal sealed class ZerodhaMirror
 
         _openSymbol = symbol;
         _boughtQuantity = quantity;
+        return true;
     }
 
-    private async Task SellAsync(decimal limitPrice)
+    private async Task<bool> SellAsync(decimal limitPrice)
     {
         if (_openSymbol is null)
         {
             Console.Error.WriteLine(
                 "Zerodha: nothing to sell, because this run has no mirrored Zerodha buy. " +
                 "Skipping so that no short position is opened by accident.");
-            return;
+            return false;
         }
 
         string symbol = _openSymbol;
@@ -192,24 +221,24 @@ internal sealed class ZerodhaMirror
         {
             Console.WriteLine($"[DRY RUN] Zerodha would SELL {symbol} x {_boughtQuantity} ({PriceText(limitPrice)}).");
             ClearPosition();
-            return;
+            return true;
         }
 
         // If the buy limit order is still resting, stop it from filling after we have decided to exit.
         // "Already complete" is the normal case, so an error here is expected and ignored.
-        if (_buyOrderId is not null)
-        {
-            string buyOrderId = _buyOrderId;
-            try
-            {
-                await Task.Run(() => _kite.CancelOrder(buyOrderId));
-                Console.WriteLine("Zerodha: cancelled the unfilled part of the buy order.");
-            }
-            catch (Exception)
-            {
-                // Already filled (or rejected); nothing to cancel.
-            }
-        }
+        //if (_buyOrderId is not null)
+        //{
+        //    string buyOrderId = _buyOrderId;
+        //    try
+        //    {
+        //        await Task.Run(() => _kite.CancelOrder(buyOrderId));
+        //        Console.WriteLine("Zerodha: cancelled the unfilled part of the buy order.");
+        //    }
+        //    catch (Exception)
+        //    {
+        //        // Already filled (or rejected); nothing to cancel.
+        //    }
+        //}
 
         var positions = await Task.Run(() => _kite.GetPositions());
         int held = positions.Net
@@ -223,13 +252,14 @@ internal sealed class ZerodhaMirror
         {
             Console.WriteLine($"Zerodha: no open quantity in {symbol} (the buy was not filled), so there is nothing to sell.");
             ClearPosition();
-            return;
+            return true;
         }
 
         Console.WriteLine($"Zerodha: SELL {symbol} x {quantity} ({PriceText(limitPrice)}).");
         string orderId = await PlaceAsync(symbol, Constants.TRANSACTION_TYPE_SELL, quantity, limitPrice);
         Console.WriteLine($"Zerodha: sell order accepted (order id {orderId}).");
         ClearPosition();
+        return true;
     }
 
     private async Task<string> PlaceAsync(string symbol, string transactionType, int quantity, decimal limitPrice)
