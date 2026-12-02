@@ -20,9 +20,21 @@ internal static class StrategyFlow
 
     public static async Task RunAsync(
         SharekhanOptions options, SharekhanApiClient api, string accessToken, string customerId,
-        ZerodhaMirror? mirror = null, ZerodhaTickFeed? tickFeed = null)
+        ZerodhaMirror? mirror = null, ZerodhaTickFeed? tickFeed = null, IReadOnlyList<IOrderMirror>? otherMirrors = null)
     {
         StrategySettings s = options.Strategy;
+
+        // Every second account that repeats the orders (Zerodha first, then the others).
+        var mirrors = new List<IOrderMirror>();
+        if (mirror is not null)
+        {
+            mirrors.Add(mirror);
+        }
+
+        if (otherMirrors is not null)
+        {
+            mirrors.AddRange(otherMirrors);
+        }
 
         // Backup prices from the Zerodha WebSocket, used only if the Sharekhan stream fails.
         tickFeed ??= mirror?.TickFeed;
@@ -43,11 +55,11 @@ internal static class StrategyFlow
             return;
         }
 
-        if (!s.PlaceSharekhanOrders && mirror is null)
+        if (!s.PlaceSharekhanOrders && mirrors.Count == 0)
         {
             Console.Error.WriteLine(
-                "Strategy settings problem: PlaceSharekhanOrders is false, but Zerodha mirroring is not on, so no order " +
-                "would be sent anywhere. Turn Zerodha on (Zerodha:Enabled), or set PlaceSharekhanOrders to true.");
+                "Strategy settings problem: PlaceSharekhanOrders is false, but no mirror (Zerodha or Shoonya) is on, so no " +
+                "order would be sent anywhere. Turn one on (Zerodha:Enabled / Shoonya:Enabled), or set PlaceSharekhanOrders to true.");
             return;
         }
 
@@ -59,12 +71,12 @@ internal static class StrategyFlow
         Console.WriteLine($"  Size   : {s.Lots} lot(s) x {s.LotSize} = {s.Lots * s.LotSize} qty");
         if (!s.PlaceSharekhanOrders)
         {
-            Console.WriteLine("  Orders : Sharekhan orders are OFF (PlaceSharekhanOrders = false); trades go to Zerodha only");
+            Console.WriteLine("  Orders : Sharekhan orders are OFF (PlaceSharekhanOrders = false); trades go to " + string.Join(" and ", mirrors.Select(m => m.Name)) + " only");
         }
 
-        if (mirror is not null)
+        foreach (IOrderMirror m in mirrors)
         {
-            Console.WriteLine($"  {(s.PlaceSharekhanOrders ? "Mirror" : "Trade ")} : {mirror.Describe()}");
+            Console.WriteLine($"  {(s.PlaceSharekhanOrders ? "Mirror" : "Trade ")} : {m.Describe()}");
         }
 
         if (zerodhaStream)
@@ -110,6 +122,9 @@ internal static class StrategyFlow
                 return;
             }
 
+            // Let each mirror look up its own contract details now, so nothing has to be looked up when an order is due.
+            await Task.WhenAll(mirrors.Select(m => m.PrepareAsync(chosen)));
+
             // If the prices come from Zerodha (chosen, or because Sharekhan gave none in the scan), the watch starts on
             // Zerodha straight away. Otherwise let the server release the Sharekhan scan connection before opening the
             // next one (some servers allow only one connection per access token and close the newer one while the
@@ -127,7 +142,7 @@ internal static class StrategyFlow
                 }
             }
 
-            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts, mirror, tickFeed, onZerodha, zerodhaStream);
+            await WatchAsync(options, api, accessToken, customerId, chosen, picked, userCts, mirrors, tickFeed, onZerodha, zerodhaStream);
         }
         catch (InvalidOperationException ex)
         {
@@ -416,7 +431,7 @@ internal static class StrategyFlow
         List<OptionContract> chosen,
         Dictionary<string, decimal> startPrices,
         CancellationTokenSource userCts,
-        ZerodhaMirror? mirror,
+        IReadOnlyList<IOrderMirror> mirrors,
         ZerodhaTickFeed? tickFeed,
         bool startOnZerodha = false,
         bool zerodhaChosen = false)
@@ -424,7 +439,7 @@ internal static class StrategyFlow
         StrategySettings s = options.Strategy;
         Dictionary<string, OptionContract> byCode = chosen.ToDictionary(c => c.Code);
         var engine = new StrategyEngine(s, startPrices);
-        var orders = new OrderPlacer(api, s, customerId, mirror);
+        var orders = new OrderPlacer(api, s, customerId, mirrors);
         var channel = Channel.CreateUnbounded<(string Code, decimal Ltp, long Seq)>();
 
         // The number of the newest price queued for each option, so the screen can skip stale prices of an option

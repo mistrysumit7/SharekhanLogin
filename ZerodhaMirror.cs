@@ -18,7 +18,7 @@ namespace SharekhanLogin;
 ///   * A Zerodha failure is reported loudly but never changes the Sharekhan strategy result (unless Sharekhan orders
 ///     are switched off with PlaceSharekhanOrders = false; then the Zerodha result is the strategy result).
 /// </summary>
-internal sealed class ZerodhaMirror
+internal sealed class ZerodhaMirror : IOrderMirror
 {
     private const string NfoExchange = "NFO";
     private const string OrderTag = "SKMIRROR";
@@ -56,8 +56,13 @@ internal sealed class ZerodhaMirror
     /// <summary>Zerodha WebSocket prices for the followed option(s), or null when neither FeedFallback nor UseZerodhaWebSocket is on.</summary>
     public ZerodhaTickFeed? TickFeed { get; }
 
+    public string Name => "Zerodha";
+
     public string Describe() =>
         $"Zerodha {(_dryRun ? "DRY RUN" : "LIVE")} - {_lots} lot(s), {_settings.OrderType} {_settings.Product}";
+
+    /// <summary>Nothing to prepare: every NFO instrument was loaded when the mirror was created.</summary>
+    public Task PrepareAsync(IReadOnlyList<OptionContract> contracts) => Task.CompletedTask;
 
     /// <summary>
     /// Signs in (reusing the configured access token if it still works), downloads the NFO instruments and returns
@@ -117,7 +122,7 @@ internal sealed class ZerodhaMirror
                 kite.SetAccessToken(token);
                 activeToken = token;
             }
-            Console.WriteLine("Zerodha: Access Token  : " + activeToken);
+
             Console.WriteLine("Zerodha: downloading the NFO instruments list...");
             List<Instrument> all = await Task.Run(() => kite.GetInstruments(NfoExchange));
 
@@ -402,6 +407,12 @@ internal sealed class ZerodhaMirror
         string requestToken = Uri.UnescapeDataString(RequestTokenParser.Extract(input));
         User user = await Task.Run(() => kite.GenerateSession(requestToken, z.ApiSecret));
         Console.WriteLine("Zerodha: signed in.");
+        Console.WriteLine();
+        Console.WriteLine("Zerodha access token (new sign-in; it expires tomorrow morning):");
+        Console.WriteLine($"  AccessToken : {user.AccessToken}");
+        Console.WriteLine("  To skip the browser login on later runs today, paste it into ZerodhaSettings.AccessToken, the Zerodha");
+        Console.WriteLine("  settings, or the ZERODHA_ACCESS_TOKEN environment variable.");
+        Console.WriteLine();
         return user.AccessToken;
     }
 }

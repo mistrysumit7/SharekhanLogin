@@ -7,8 +7,8 @@ namespace SharekhanLogin;
 /// Builds and sends buy/sell orders for an option contract. In DryRun mode (the default) the payload is only printed.
 /// The field names follow Sharekhan's cash-order sample plus the derivative fields; confirm them against the
 /// current order documentation before turning DryRun off.
-/// When a <see cref="ZerodhaMirror"/> is supplied, every order Sharekhan accepts is repeated in the Zerodha account.
-/// With PlaceSharekhanOrders = false nothing is sent to Sharekhan and the Zerodha order is the only one.
+/// Every order Sharekhan accepts is repeated by each <see cref="IOrderMirror"/> (Zerodha, Shoonya), all at once.
+/// With PlaceSharekhanOrders = false nothing is sent to Sharekhan and the mirrors' orders are the only ones.
 /// </summary>
 internal sealed class OrderPlacer
 {
@@ -21,14 +21,15 @@ internal sealed class OrderPlacer
     private readonly SharekhanApiClient _api;
     private readonly StrategySettings _settings;
     private readonly string _customerId;
-    private readonly ZerodhaMirror? _mirror;
+    private readonly IReadOnlyList<IOrderMirror> _mirrors;
 
-    public OrderPlacer(SharekhanApiClient api, StrategySettings settings, string customerId, ZerodhaMirror? mirror = null)
+    public OrderPlacer(
+        SharekhanApiClient api, StrategySettings settings, string customerId, IReadOnlyList<IOrderMirror>? mirrors = null)
     {
         _api = api;
         _settings = settings;
         _customerId = customerId;
-        _mirror = mirror;
+        _mirrors = mirrors ?? Array.Empty<IOrderMirror>();
     }
 
     /// <summary>Returns true if the order was accepted (or, in dry-run, would have been sent).</summary>
@@ -36,15 +37,16 @@ internal sealed class OrderPlacer
     {
         if (!_settings.PlaceSharekhanOrders)
         {
-            // Zerodha only: its order is the strategy's order, so its result is the result.
-            if (_mirror is null)
+            // Mirrors only: their orders are the strategy's orders. It counts as placed if at least one of them placed it
+            // (each mirror reports its own failure), so one broker being down does not stop the other.
+            if (_mirrors.Count == 0)
             {
-                Console.Error.WriteLine("PlaceSharekhanOrders is false but there is no Zerodha mirror, so no order was sent.");
+                Console.Error.WriteLine("PlaceSharekhanOrders is false but there is no mirror (Zerodha / Shoonya), so no order was sent.");
                 return false;
             }
 
             Console.WriteLine($"Sharekhan order skipped (PlaceSharekhanOrders is false): {(buy ? "BUY" : "SELL")} {contract.TradingSymbol}.");
-            return await _mirror.MirrorAsync(buy, contract, LimitPrice(buy, ltp));
+            return await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp));
         }
 
         Dictionary<string, object> body = Build(buy, contract, ltp);
@@ -77,14 +79,21 @@ internal sealed class OrderPlacer
             }
         }
 
-        // Mirror only what Sharekhan accepted, so Zerodha never gets a trade Sharekhan did not take. The mirror
-        // reports its own failures and never throws, so it cannot change the result returned to the strategy.
-        if (accepted && _mirror is not null)
+        // Mirror only what Sharekhan accepted, so the other accounts never get a trade Sharekhan did not take. The
+        // mirrors report their own failures and never throw, so they cannot change the result returned to the strategy.
+        if (accepted && _mirrors.Count > 0)
         {
-            await _mirror.MirrorAsync(buy, contract, LimitPrice(buy, ltp));
+            await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp));
         }
 
         return accepted;
+    }
+
+    /// <summary>Sends the order to every mirror at the same time. True if at least one of them placed it.</summary>
+    private async Task<bool> MirrorAllAsync(bool buy, OptionContract contract, decimal limitPrice)
+    {
+        bool[] results = await Task.WhenAll(_mirrors.Select(m => m.MirrorAsync(buy, contract, limitPrice)));
+        return results.Any(placed => placed);
     }
 
     /// <summary>Marketable limit price: through the market by LimitBuffer, on the 0.05 tick grid.</summary>

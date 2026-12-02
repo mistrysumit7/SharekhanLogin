@@ -130,9 +130,28 @@ try
         }
     }
 
+    // ---- Optional: mirror every Sharekhan buy/sell into a Shoonya account (option lookup + orders only) ----
+    var otherMirrors = new List<IOrderMirror>();
     if (options.Strategy.Enabled)
     {
-        await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId, mirror);
+        SharekhanLogin.Mirroring.ShoonyaConfig shoonya = SharekhanLogin.Mirroring.ShoonyaConfig.Load();
+        if (shoonya.Enabled)
+        {
+            ShoonyaOrderMirror? shoonyaMirror = await ShoonyaOrderMirror.CreateAsync(options, shoonya);
+            if (shoonyaMirror is null)
+            {
+                Console.Error.WriteLine("Shoonya mirroring is turned on but could not be set up, so nothing was started. " +
+                                        "Fix the problem above, or set Shoonya:Enabled to false to trade without Shoonya.");
+                return 1;
+            }
+
+            otherMirrors.Add(shoonyaMirror);
+        }
+    }
+
+    if (options.Strategy.Enabled)
+    {
+        await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId, mirror, otherMirrors: otherMirrors);
     }
     else
     {
