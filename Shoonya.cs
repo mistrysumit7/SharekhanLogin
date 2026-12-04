@@ -91,11 +91,11 @@ namespace SharekhanLogin.Mirroring
     public class ShoonyaConfig
     {
         /// <summary>Opt-in. When false (the default) nothing is sent to Shoonya.</summary>
-        public bool Enabled { get; set; } = true;
+        public bool Enabled { get; set; } = false;
 
         // --- login ---
-        public string ClientId { get; set; } = "FN141766_U";      // your Shoonya API Client Id (env: SHOONYA_CLIENT_ID)
-        public string SecretCode { get; set; } = "JrHC6HD8HnJKPo6acGPDJJ7obcIdyBrn5cMLHLzNgXxy0CB6OOBppeJO85Q6xkki";    // your Secret Code        (env: SHOONYA_SECRET)
+        public string ClientId { get; set; } = "FN144750_U";      // your Shoonya API Client Id (env: SHOONYA_CLIENT_ID)
+        public string SecretCode { get; set; } = "bxIPPqmzcFpCndArpyxjk3ezxY8NqJ33p1kCnrA1ijkPciNxc8Y3q8i1dMy48M3n";    // your Secret Code        (env: SHOONYA_SECRET)
         // MUST match the redirect URL registered for your Client Id. If it is http://localhost:PORT/..., the
         // code is captured automatically; otherwise you are asked to paste the redirected URL / code.
         public string RedirectUrl { get; set; } = "http://localhost:5000/callback";
@@ -104,13 +104,13 @@ namespace SharekhanLogin.Mirroring
 
         // --- session: filled by every login; you can also set them yourself to skip the browser login ---
         /// <summary>The Shoonya user id the access token belongs to (env: SHOONYA_USER_ID). Replaced by every new login.</summary>
-        public string UserId { get; set; } = "FN141766";
+        public string UserId { get; set; } = "FN144750";
         /// <summary>
         /// Optional. Shoonya access tokens last for one day. Paste today's token here (the app prints it after every
         /// sign-in; env: SHOONYA_ACCESS_TOKEN) and the browser login is skipped for as long as it still works.
         /// Empty or expired: the app signs in through the browser as before.
         /// </summary>
-        public string AccessToken { get; set; } = "b678a4d99319794c8ac97d5713a4a9e3e7edbf9d5f2dc75803d6750978439c56";
+        public string AccessToken { get; set; } = "";
 
         // --- API ---
         public string BaseUrl { get; set; } = "https://api.shoonya.com/NorenWClientAPI";

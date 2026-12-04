@@ -19,7 +19,7 @@ public sealed class ZerodhaSettings
     /// Optional. Kite access tokens expire every day; if this is empty or expired the app opens the Kite login
     /// page and captures the request token itself.
     /// </summary>
-    public string? AccessToken { get; set; } = "P0P1ISQoSAn28mnq3XspAOgkMM6ge3FL";
+    public string? AccessToken { get; set; } = "uhJuxsu2C3T8rn2OD4O1CjKisUpT2kv5";
 
     /// <summary>Must match the redirect URL registered for your Kite Connect app. Must be http://localhost or 127.0.0.1.</summary>
     public string RedirectUri { get; set; } = "http://localhost:5000/callback/";
@@ -34,7 +34,7 @@ public sealed class ZerodhaSettings
     public int? Lots { get; set; }
 
     /// <summary>Print the Zerodha order instead of sending it. The strategy's own DryRun also forces this on.</summary>
-    public bool DryRun { get; set; } = false;
+    public bool DryRun { get; set; } = true;
 
     /// <summary>
     /// Send the Zerodha REST calls (login, instruments, orders, positions) over IPv4 only. Zerodha rejects orders from

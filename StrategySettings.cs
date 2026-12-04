@@ -19,23 +19,46 @@ public sealed class StrategySettings
     public string Underlying { get; set; } = "NIFTY";
 
     /// <summary>Candidate premium band: pick the CE and the PE whose price is inside it (closest to the middle).</summary>
-    public decimal PickMin { get; set; } = 15m;
-    public decimal PickMax { get; set; } = 18m;
+    public decimal PickMin { get; set; } = 280;
+    public decimal PickMax { get; set; } = 310m;
 
     /// <summary>Optional strike window, to limit how many instruments are subscribed during the scan.</summary>
-    public int? StrikeFrom { get; set; } = 24000;
-    public int? StrikeTo { get; set; } = 28000;
+    public int? StrikeFrom { get; set; } = 25000;
+    public int? StrikeTo { get; set; } = 27000;
 
     /// <summary>Buy when a picked option's price crosses up through this level.</summary>
-    public decimal EntryPrice { get; set; } = 17m;
+    public decimal EntryPrice { get; set; } = 327m;
 
     /// <summary>Sell (take profit) at or above this level.</summary>
-    public decimal TargetPrice { get; set; } = 18;
+    public decimal TargetPrice { get; set; } = 333;
 
-    /// <summary>Sell (square off) at or below this level while in the position.</summary>
-    public decimal StopPrice { get; set; } = 11;
+    /// <summary>
+    /// Sell (square off) at or below this level while in the position. Always active, from the moment of the entry, in every
+    /// mode. With TrailingStop on, once the target is reached this is the lowest the trailing stop can ever be.
+    /// </summary>
+    public decimal StopPrice { get; set; } = 319;
 
-    public int Lots { get; set; } = 1;//Only change this
+    /// <summary>
+    /// When true the stop starts trailing only AFTER the target is reached. Until then the fixed StopPrice protects all the
+    /// lots. At TargetPrice half of the lots are sold (rounded up: 5 lots gives 3); the stop then sits TrailingStopPoints
+    /// below the highest price reached for the rest, never moves down and never goes below StopPrice. With 1 lot (not split)
+    /// the target sells it all, so only the fixed StopPrice applies.
+    /// When false (the default) the whole position is sold at the target or at the fixed StopPrice, as before.
+    /// </summary>
+    public bool TrailingStop { get; set; } = true;
+
+    /// <summary>
+    /// How far below the highest price the trailing stop sits, in premium points. Null means EntryPrice - StopPrice, which
+    /// is a wide gap with the usual StopPrice; set a small value here for a tight trailing stop.
+    /// </summary>
+    public decimal? TrailingStopPoints { get; set; } = 6;
+
+    public decimal EffectiveTrailPoints => TrailingStopPoints ?? (EntryPrice - StopPrice);
+
+    /// <summary>Lots sold at TargetPrice: all of them, or half (rounded up) when TrailingStop is on.</summary>
+    public int TargetLots => TrailingStop ? LotSplit.TargetLots(Lots) : Lots;
+
+    public int Lots { get; set; } = 2;//Only change this
 
     /// <summary>Contracts per lot. Check the current NIFTY lot size; NSE revises it from time to time.</summary>
     public int LotSize { get; set; } = 65;
@@ -58,6 +81,7 @@ public sealed class StrategySettings
         if (!(StopPrice < EntryPrice && EntryPrice < TargetPrice))
             return "Need StopPrice < EntryPrice < TargetPrice.";
         if (Lots <= 0 || LotSize <= 0) return "Lots and LotSize must be positive.";
+        if (TrailingStopPoints is <= 0) return "TrailingStopPoints must be positive (or leave it unset to use EntryPrice - StopPrice).";
         if (ScanSeconds <= 0) return "ScanSeconds must be positive.";
         if (string.IsNullOrWhiteSpace(Underlying)) return "Underlying is empty.";
         return null;

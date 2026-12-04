@@ -33,7 +33,9 @@ internal sealed class ZerodhaMirror : IOrderMirror
     // What this run has bought on Zerodha and not yet sold.
     private string? _openSymbol;
     private string? _buyOrderId;
-    private int _boughtQuantity;
+    private int _boughtQuantity;   // bought and not yet sold; goes down when only the target lots are sold
+    private int _boughtLotSize;
+    private bool _soldOut;         // this run's position was sold in full (so a later sell has nothing left to do)
 
     private ZerodhaMirror(
         Kite kite, ZerodhaSettings settings, string underlying, int lots, bool dryRun,
@@ -153,13 +155,13 @@ internal sealed class ZerodhaMirror : IOrderMirror
     /// dry run) or when there was nothing to do; false when it was not placed. Only the strategy's Zerodha-only mode
     /// (PlaceSharekhanOrders = false) looks at the result.
     /// </summary>
-    public async Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice)
+    public async Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part = SellPart.All)
     {
         try
         {
             return buy
                 ? await BuyAsync(contract, limitPrice)
-                : await SellAsync(limitPrice);
+                : await SellAsync(limitPrice, part);
         }
         catch (Exception ex)
         {
@@ -207,13 +209,21 @@ internal sealed class ZerodhaMirror : IOrderMirror
 
         _openSymbol = symbol;
         _boughtQuantity = quantity;
+        _boughtLotSize = Convert.ToInt32(instrument.Value.LotSize);
+        _soldOut = false;
         return true;
     }
 
-    private async Task<bool> SellAsync(decimal limitPrice)
+    private async Task<bool> SellAsync(decimal limitPrice, SellPart part)
     {
         if (_openSymbol is null)
         {
+            if (_soldOut)
+            {
+                Console.WriteLine("Zerodha: this run's position is already sold in full; nothing more to sell.");
+                return true;
+            }
+
             Console.Error.WriteLine(
                 "Zerodha: nothing to sell, because this run has no mirrored Zerodha buy. " +
                 "Skipping so that no short position is opened by accident.");
@@ -222,18 +232,24 @@ internal sealed class ZerodhaMirror : IOrderMirror
 
         string symbol = _openSymbol;
 
+        // Target part: half of this account's lots (rounded up). Otherwise everything still held.
+        int wanted = part == SellPart.Target
+            ? Math.Min(_boughtQuantity, LotSplit.TargetLots(_lots) * _boughtLotSize)
+            : _boughtQuantity;
+
         if (_dryRun)
         {
-            Console.WriteLine($"[DRY RUN] Zerodha would SELL {symbol} x {_boughtQuantity} ({PriceText(limitPrice)}).");
-            ClearPosition();
+            Console.WriteLine($"[DRY RUN] Zerodha would SELL {symbol} x {wanted}{PartText(part)} ({PriceText(limitPrice)}).");
+            Remaining(_boughtQuantity - wanted);
             return true;
         }
 
         // If the buy limit order is still resting, stop it from filling after we have decided to exit.
-        // "Already complete" is the normal case, so an error here is expected and ignored.
+        //// "Already complete" is the normal case, so an error here is expected and ignored.
         //if (_buyOrderId is not null)
         //{
         //    string buyOrderId = _buyOrderId;
+        //    _buyOrderId = null; // only once: a retried sell must not cancel again
         //    try
         //    {
         //        await Task.Run(() => _kite.CancelOrder(buyOrderId));
@@ -252,7 +268,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
                         string.Equals(p.Product, _settings.Product, StringComparison.OrdinalIgnoreCase))
             .Sum(p => Convert.ToInt32(p.Quantity));
 
-        int quantity = Math.Min(held, _boughtQuantity);
+        int quantity = Math.Min(held, wanted);
         if (quantity <= 0)
         {
             Console.WriteLine($"Zerodha: no open quantity in {symbol} (the buy was not filled), so there is nothing to sell.");
@@ -260,11 +276,28 @@ internal sealed class ZerodhaMirror : IOrderMirror
             return true;
         }
 
-        Console.WriteLine($"Zerodha: SELL {symbol} x {quantity} ({PriceText(limitPrice)}).");
+        Console.WriteLine($"Zerodha: SELL {symbol} x {quantity}{PartText(part)} ({PriceText(limitPrice)}).");
         string orderId = await PlaceAsync(symbol, Constants.TRANSACTION_TYPE_SELL, quantity, limitPrice);
         Console.WriteLine($"Zerodha: sell order accepted (order id {orderId}).");
-        ClearPosition();
+
+        // What is left is what the account holds (never more than this run bought) minus what was just sold.
+        Remaining(Math.Max(0, Math.Min(held, _boughtQuantity) - quantity));
         return true;
+    }
+
+    private static string PartText(SellPart part) => part == SellPart.Target ? " (target lots only)" : "";
+
+    /// <summary>Records what is still held after a sell; nothing left means the position is closed.</summary>
+    private void Remaining(int quantity)
+    {
+        if (quantity > 0)
+        {
+            _boughtQuantity = quantity;
+        }
+        else
+        {
+            ClearPosition();
+        }
     }
 
     private async Task<string> PlaceAsync(string symbol, string transactionType, int quantity, decimal limitPrice)
@@ -294,6 +327,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
         _openSymbol = null;
         _buyOrderId = null;
         _boughtQuantity = 0;
+        _soldOut = true;
     }
 
     private Instrument? Find(OptionContract contract) =>

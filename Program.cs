@@ -149,6 +149,24 @@ try
         }
     }
 
+    // ---- Optional: mirror every Sharekhan buy/sell into a Motilal Oswal account (contract lookup + orders only) ----
+    if (options.Strategy.Enabled)
+    {
+        MotilalConfig motilal = MotilalConfig.Load();
+        if (motilal.Enabled)
+        {
+            MotilalOrderMirror? motilalMirror = await MotilalOrderMirror.CreateAsync(options, motilal);
+            if (motilalMirror is null)
+            {
+                Console.Error.WriteLine("Motilal Oswal mirroring is turned on but could not be set up, so nothing was started. " +
+                                        "Fix the problem above, or set Motilal:Enabled to false to trade without Motilal.");
+                return 1;
+            }
+
+            otherMirrors.Add(motilalMirror);
+        }
+    }
+
     if (options.Strategy.Enabled)
     {
         await StrategyFlow.RunAsync(options, api, FinalAccessToken, customerId, mirror, otherMirrors: otherMirrors);

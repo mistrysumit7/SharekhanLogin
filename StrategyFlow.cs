@@ -67,7 +67,25 @@ internal static class StrategyFlow
         Console.WriteLine($"{s.Underlying} options strategy ({(s.DryRun ? "DRY RUN - no orders will be sent" : "LIVE - real orders")})");
         Console.WriteLine($"  Pick   : nearest-expiry CE and PE with premium {s.PickMin}-{s.PickMax}");
         Console.WriteLine($"  Enter  : buy the first one that rises to {s.EntryPrice}");
-        Console.WriteLine($"  Exit   : sell at {s.TargetPrice}, or at {s.StopPrice} if it falls that far first");
+        if (s.TrailingStop)
+        {
+            int trailing = s.Lots - s.TargetLots;
+            if (trailing > 0)
+            {
+                Console.WriteLine($"  Exit   : {s.TargetLots} of {s.Lots} lot(s) at {s.TargetPrice}; the other {trailing} have no target and exit at the trailing stop");
+                Console.WriteLine($"  Stop   : {s.StopPrice} for all lots from the entry. After {s.TargetPrice} is reached it trails {s.EffectiveTrailPoints} below the highest price for the remaining lots (never moves down, never below {s.StopPrice})");
+            }
+            else
+            {
+                Console.WriteLine($"  Exit   : all {s.Lots} lot(s) at {s.TargetPrice} (1 lot is not split, so there is nothing left to trail)");
+                Console.WriteLine($"  Stop   : {s.StopPrice}");
+            }
+        }
+        else
+        {
+            Console.WriteLine($"  Exit   : sell at {s.TargetPrice}, or at {s.StopPrice} if it falls that far first");
+        }
+
         Console.WriteLine($"  Size   : {s.Lots} lot(s) x {s.LotSize} = {s.Lots * s.LotSize} qty");
         if (!s.PlaceSharekhanOrders)
         {
@@ -725,7 +743,15 @@ internal static class StrategyFlow
                     Console.WriteLine($"{DateTime.Now:HH:mm:ss}  {contract.TradingSymbol,-26}  {contract.Strike}  {contract.Type}  LTP {ltp}");
                 }
 
+                decimal stopBefore = engine.CurrentStop;
                 Decision decision = engine.OnTick(code, ltp);
+
+                // The trailing stop only ever moves up; say so each time it does (not on the entry tick itself).
+                if (engine.TrailingActive && decision != Decision.Buy && engine.State is StrategyState.InPosition or StrategyState.Exiting
+                    && engine.CurrentStop > stopBefore)
+                {
+                    Console.WriteLine($">>> TRAIL: highest {engine.Highest}, stop raised {stopBefore} -> {engine.CurrentStop}.");
+                }
 
                 switch (decision)
                 {
@@ -737,6 +763,10 @@ internal static class StrategyFlow
                             engine.EntryPlaced(code);
                             onEntered(code);
                             Console.WriteLine("Entry order sent. Watching for the exit...");
+                            if (s.TrailingStop)
+                            {
+                                Console.WriteLine($"Stop {s.StopPrice} is active; it starts trailing once the target {s.TargetPrice} is reached.");
+                            }
                         }
                         else
                         {
@@ -745,13 +775,38 @@ internal static class StrategyFlow
                         }
                         break;
 
+                    case Decision.SellTargetPart:
+                        Console.WriteLine(
+                            $">>> TARGET: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, target {s.TargetPrice} reached. " +
+                            $"Selling {s.TargetLots} of {s.Lots} lot(s); the other {s.Lots - s.TargetLots} stay open and the trailing stop starts now at {engine.TrailingStopLevel}.");
+                        if (await orders.PlaceAsync(false, contract, s.TargetPrice, SellPart.Target))
+                        {
+                            engine.TargetPartPlaced();
+                            Console.WriteLine(
+                                $"Target lots sold. The remaining {s.Lots - s.TargetLots} lot(s) have no target now; they exit when the price falls to the trailing stop ({engine.CurrentStop} or higher).");
+                        }
+                        else
+                        {
+                            engine.ExitFailed();
+                            Console.Error.WriteLine(engine.State == StrategyState.Done
+                                ? "TARGET ORDER FAILED repeatedly. Square off manually NOW."
+                                : "TARGET ORDER FAILED. Will retry on the next tick.");
+                        }
+                        break;
+
                     case Decision.SellTarget:
                     case Decision.SellStop:
+                        decimal stopLevel = engine.CurrentStop;
                         string why = decision == Decision.SellTarget
                             ? $"target {s.TargetPrice} reached"
-                            : $"stop {s.StopPrice} hit";
-                        Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. Selling.");
-                        if (await orders.PlaceAsync(false, contract, ltp >= s.TargetPrice ? s.TargetPrice : s.StopPrice))
+                            : engine.TrailingActive && stopLevel > s.StopPrice
+                                ? $"trailing stop {stopLevel} hit (highest {engine.Highest})"
+                                : $"stop {s.StopPrice} hit";
+                        Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. Selling{(engine.TargetBooked ? " the remaining lot(s)" : "")}.");
+                        // Limit price reference: the target price for a target sell; for a stop sell the fixed stop as before, or
+                        // (trailing stop, after the target) the price that just printed, because a trailing stop sits close to the market.
+                        decimal reference = decision == Decision.SellTarget ? s.TargetPrice : engine.TrailingActive ? ltp : s.StopPrice;
+                        if (await orders.PlaceAsync(false, contract, reference))
                         {
                             engine.Finish();
                             Console.WriteLine("Exit order sent. Strategy complete.");

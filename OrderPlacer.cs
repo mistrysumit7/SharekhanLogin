@@ -22,6 +22,7 @@ internal sealed class OrderPlacer
     private readonly StrategySettings _settings;
     private readonly string _customerId;
     private readonly IReadOnlyList<IOrderMirror> _mirrors;
+    private int _lotsSold; // lots already sold at the target (trailing stop mode), so the final sell only closes the rest
 
     public OrderPlacer(
         SharekhanApiClient api, StrategySettings settings, string customerId, IReadOnlyList<IOrderMirror>? mirrors = null)
@@ -32,8 +33,22 @@ internal sealed class OrderPlacer
         _mirrors = mirrors ?? Array.Empty<IOrderMirror>();
     }
 
-    /// <summary>Returns true if the order was accepted (or, in dry-run, would have been sent).</summary>
-    public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp)
+    /// <summary>
+    /// Returns true if the order was accepted (or, in dry-run, would have been sent). <paramref name="part"/> only
+    /// matters for a sell: Target sells the target lots only, All sells everything not yet sold.
+    /// </summary>
+    public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp, SellPart part = SellPart.All)
+    {
+        bool placed = await PlaceCoreAsync(buy, contract, ltp, part);
+        if (placed && !buy && part == SellPart.Target)
+        {
+            _lotsSold = _settings.TargetLots;
+        }
+
+        return placed;
+    }
+
+    private async Task<bool> PlaceCoreAsync(bool buy, OptionContract contract, decimal ltp, SellPart part)
     {
         if (!_settings.PlaceSharekhanOrders)
         {
@@ -46,10 +61,13 @@ internal sealed class OrderPlacer
             }
 
             Console.WriteLine($"Sharekhan order skipped (PlaceSharekhanOrders is false): {(buy ? "BUY" : "SELL")} {contract.TradingSymbol}.");
-            return await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp));
+            return await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp), part);
         }
 
-        Dictionary<string, object> body = Build(buy, contract, ltp);
+        int lots = buy ? _settings.Lots
+            : part == SellPart.Target ? _settings.TargetLots
+            : _settings.Lots - _lotsSold;
+        Dictionary<string, object> body = Build(buy, contract, ltp, lots * _settings.LotSize);
         bool accepted;
 
         if (_settings.DryRun)
@@ -83,16 +101,16 @@ internal sealed class OrderPlacer
         // mirrors report their own failures and never throw, so they cannot change the result returned to the strategy.
         if (accepted && _mirrors.Count > 0)
         {
-            await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp));
+            await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp), part);
         }
 
         return accepted;
     }
 
     /// <summary>Sends the order to every mirror at the same time. True if at least one of them placed it.</summary>
-    private async Task<bool> MirrorAllAsync(bool buy, OptionContract contract, decimal limitPrice)
+    private async Task<bool> MirrorAllAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part)
     {
-        bool[] results = await Task.WhenAll(_mirrors.Select(m => m.MirrorAsync(buy, contract, limitPrice)));
+        bool[] results = await Task.WhenAll(_mirrors.Select(m => m.MirrorAsync(buy, contract, limitPrice, part)));
         return results.Any(placed => placed);
     }
 
@@ -103,7 +121,7 @@ internal sealed class OrderPlacer
         return Math.Max(0.05m, Math.Round(raw / 0.05m) * 0.05m);
     }
 
-    private Dictionary<string, object> Build(bool buy, OptionContract contract, decimal ltp)
+    private Dictionary<string, object> Build(bool buy, OptionContract contract, decimal ltp, int quantity)
     {
         decimal price = LimitPrice(buy, ltp);
         _ = int.TryParse(contract.Code, out int scripCode);
@@ -115,7 +133,7 @@ internal sealed class OrderPlacer
             ["tradingSymbol"] = contract.TradingSymbol,
             ["exchange"] = InstrumentKey.NseFno,
             ["transactionType"] = buy ? "B" : "S",
-            ["quantity"] = _settings.Lots * _settings.LotSize,
+            ["quantity"] = quantity,
             ["disclosedQty"] = 0,
             ["price"] = price.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
             ["triggerPrice"] = "0",
