@@ -2,29 +2,38 @@ namespace SharekhanLogin;
 
 internal enum StrategyState { Watching, Entering, InPosition, Exiting, Done }
 
+/// <summary>
+/// What the engine wants done. "Enter" opens the position (a BUY normally, a SELL when short selling) and the exits close
+/// it (a SELL normally, a BUY when short selling).
+/// </summary>
 internal enum Decision
 {
     None,
-    Buy,
 
-    /// <summary>Target reached: sell everything.</summary>
-    SellTarget,
+    /// <summary>Open the position.</summary>
+    Enter,
 
-    /// <summary>Target reached with the trailing stop on: sell only the target lots; the rest keep trailing.</summary>
-    SellTargetPart,
+    /// <summary>Target reached: close everything.</summary>
+    ExitTarget,
 
-    /// <summary>Stop hit: sell everything still held. The fixed StopPrice is always active; with TrailingStop it rises after the target.</summary>
-    SellStop
+    /// <summary>Target reached with the trailing stop on: close only the target lots; the rest keep trailing.</summary>
+    ExitTargetPart,
+
+    /// <summary>Stop hit: close everything still open. The fixed stop is always active; with TrailingStop it trails after the target.</summary>
+    ExitStop
 }
 
 /// <summary>
-/// The trading rules, with no I/O so they are easy to test:
+/// The trading rules, with no I/O so they are easy to test. Normal (buy first) strategy:
 ///   Watching   - buy the first picked option whose price crosses UP through EntryPrice (and is still below TargetPrice).
 ///   InPosition - sell at or above TargetPrice, or at or below the stop, whichever happens first.
 ///                The stop is StopPrice and it is ALWAYS active, from the moment of the entry.
 ///                With TrailingStop and 2+ lots, the target sells only half of the lots; the engine then stays in position and
 ///                the stop starts trailing for the rest: it becomes highest price seen - trail points (never below StopPrice,
 ///                never moving down). Before the target the stop is just StopPrice, with or without TrailingStop.
+/// With ShortSell on, everything is mirrored with the Short* settings: the entry SELLS (when the price falls down through
+/// ShortEntryPrice, or rises up to it with ShortEntryOnRise), the target is BELOW the entry and buys back, the stop is ABOVE it
+/// and always active, and the trailing stop (after the target) sits trail points above the lowest price, never moving up.
 /// Only one position is ever taken; once one option triggers, the other is ignored.
 /// </summary>
 internal sealed class StrategyEngine
@@ -34,10 +43,10 @@ internal sealed class StrategyEngine
     private readonly StrategySettings _settings;
     private readonly Dictionary<string, decimal> _last;
     private int _exitAttempts;
-    private decimal _highest;
+    private decimal _best;
     private bool _targetBooked;
 
-    /// <param name="startPrices">Scrip code to the price seen during the scan (the starting point for "crossing up").</param>
+    /// <param name="startPrices">Scrip code to the price seen during the scan (the starting point for "crossing").</param>
     public StrategyEngine(StrategySettings settings, IDictionary<string, decimal> startPrices)
     {
         _settings = settings;
@@ -48,26 +57,38 @@ internal sealed class StrategyEngine
 
     public string? EntryCode { get; private set; }
 
-    /// <summary>Highest price of the entered option since the entry (0 before the entry).</summary>
-    public decimal Highest => _highest;
+    private bool Short => _settings.ShortSell;
 
-    /// <summary>True once the target lots have been sold and only the trailing lots are left.</summary>
+    /// <summary>
+    /// The best price of the entered option since the entry (0 before the entry): the highest price, or the lowest when
+    /// short selling. The trailing stop follows it.
+    /// </summary>
+    public decimal BestPrice => _best;
+
+    /// <summary>True once the target lots have been closed and only the trailing lots are left.</summary>
     public bool TargetBooked => _targetBooked;
 
-    /// <summary>True once the trailing stop is on: TrailingStop is enabled and the target lots have been sold.</summary>
+    /// <summary>True once the trailing stop is on: TrailingStop is enabled and the target lots have been closed.</summary>
     public bool TrailingActive => _settings.TrailingStop && _targetBooked;
 
     /// <summary>
-    /// Where the trailing stop sits (or would sit once it starts): the highest price minus the trail points, never below StopPrice.
-    /// Only meaningful with TrailingStop on.
+    /// Where the trailing stop sits (or would sit once it starts): trail points beyond the best price, never past the fixed
+    /// stop. Normally the highest price minus the trail points, never below StopPrice; when short selling the lowest price
+    /// plus the trail points, never above ShortStopPrice. Only meaningful with TrailingStop on.
     /// </summary>
-    public decimal TrailingStopLevel => Math.Max(_settings.StopPrice, _highest - _settings.EffectiveTrailPoints);
+    public decimal TrailingStopLevel => Short
+        ? Math.Min(_settings.StopLevel, _best + _settings.EffectiveTrailPoints)
+        : Math.Max(_settings.StopLevel, _best - _settings.EffectiveTrailPoints);
 
     /// <summary>
-    /// The level at or below which the position is sold. Always at least StopPrice: StopPrice itself until the target is
-    /// reached (or always, without TrailingStop), then the trailing stop when it is higher.
+    /// The level at which the position is closed by the stop: the fixed stop itself until the target is reached (or always,
+    /// without TrailingStop), then the trailing stop, which is always at least as protective as the fixed one.
+    /// A normal position closes at or below it, a short one at or above it.
     /// </summary>
-    public decimal CurrentStop => TrailingActive ? TrailingStopLevel : _settings.StopPrice;
+    public decimal CurrentStop => TrailingActive ? TrailingStopLevel : _settings.StopLevel;
+
+    /// <summary>True when <paramref name="stop"/> is better protected than <paramref name="reference"/> (higher normally, lower when short).</summary>
+    public bool IsTighter(decimal stop, decimal reference) => Short ? stop < reference : stop > reference;
 
     public Decision OnTick(string code, decimal ltp)
     {
@@ -81,11 +102,11 @@ internal sealed class StrategyEngine
         switch (State)
         {
             case StrategyState.Watching:
-                if (previous < _settings.EntryPrice && ltp >= _settings.EntryPrice && ltp < _settings.TargetPrice)
+                if (EntryCrossed(previous, ltp))
                 {
                     State = StrategyState.Entering;
-                    _highest = ltp;
-                    return Decision.Buy;
+                    _best = ltp;
+                    return Decision.Enter;
                 }
 
                 return Decision.None;
@@ -96,21 +117,21 @@ internal sealed class StrategyEngine
                     return Decision.None;
                 }
 
-                if (ltp > _highest)
+                if (Short ? ltp < _best : ltp > _best)
                 {
-                    _highest = ltp;
+                    _best = ltp;
                 }
 
-                if (!_targetBooked && ltp >= _settings.TargetPrice)
+                if (!_targetBooked && (Short ? ltp <= _settings.TargetLevel : ltp >= _settings.TargetLevel))
                 {
                     State = StrategyState.Exiting;
-                    return _settings.TargetLots < _settings.Lots ? Decision.SellTargetPart : Decision.SellTarget;
+                    return _settings.TargetLots < _settings.Lots ? Decision.ExitTargetPart : Decision.ExitTarget;
                 }
 
-                if (ltp <= CurrentStop)
+                if (Short ? ltp >= CurrentStop : ltp <= CurrentStop)
                 {
                     State = StrategyState.Exiting;
-                    return Decision.SellStop;
+                    return Decision.ExitStop;
                 }
 
                 return Decision.None;
@@ -120,13 +141,30 @@ internal sealed class StrategyEngine
         }
     }
 
+    /// <summary>
+    /// Whether the price just moved through the entry level in the configured direction, without having already passed the
+    /// target (or, for a short entered on a rise, the stop).
+    /// </summary>
+    private bool EntryCrossed(decimal previous, decimal ltp)
+    {
+        decimal entry = _settings.EntryLevel;
+        if (!Short)
+        {
+            return previous < entry && ltp >= entry && ltp < _settings.TargetLevel;
+        }
+
+        return _settings.ShortEntryOnRise
+            ? previous < entry && ltp >= entry && ltp < _settings.StopLevel
+            : previous > entry && ltp <= entry && ltp > _settings.TargetLevel;
+    }
+
     public void EntryPlaced(string code)
     {
         EntryCode = code;
         State = StrategyState.InPosition;
     }
 
-    /// <summary>The target lots were sold; keep the rest, which now exit only at the stop, trailing from now on.</summary>
+    /// <summary>The target lots were closed; keep the rest, which now exit only at the stop, trailing from now on.</summary>
     public void TargetPartPlaced()
     {
         _targetBooked = true;

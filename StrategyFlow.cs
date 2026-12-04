@@ -8,10 +8,11 @@ namespace SharekhanLogin;
 /// NIFTY options strategy over the WebSocket:
 ///   1. Load the NSE F&amp;O scrip master and take the nearest upcoming NIFTY expiry.
 ///   2. Subscribe to that expiry's CE/PE contracts for a few seconds and pick the CE and the PE whose premium is in
-///      the PickMin-PickMax band.
-///   3. Watch those two. Buy the first to cross up through EntryPrice.
-///   4. Once the buy is placed, drop the other option: the stream is re-opened with only the bought contract, and
-///      only that position is followed until TargetPrice or StopPrice.
+///      the PickMin-PickMax band (ShortPickMin-ShortPickMax when short selling).
+///   3. Watch those two. Buy the first to cross up through EntryPrice. With ShortSell on it is mirrored: SELL the first to
+///      cross down through ShortEntryPrice (or up to it with ShortEntryOnRise).
+///   4. Once the entry is placed, drop the other option: the stream is re-opened with only that contract, and
+///      only that position is followed until the target or the stop (a sell, or a buy-back when short selling).
 /// </summary>
 internal static class StrategyFlow
 {
@@ -65,25 +66,37 @@ internal static class StrategyFlow
 
         Console.WriteLine();
         Console.WriteLine($"{s.Underlying} options strategy ({(s.DryRun ? "DRY RUN - no orders will be sent" : "LIVE - real orders")})");
-        Console.WriteLine($"  Pick   : nearest-expiry CE and PE with premium {s.PickMin}-{s.PickMax}");
-        Console.WriteLine($"  Enter  : buy the first one that rises to {s.EntryPrice}");
+        Console.WriteLine($"  Pick   : nearest-expiry CE and PE with premium {s.PickLow}-{s.PickHigh}");
+        if (s.ShortSell)
+        {
+            Console.WriteLine($"  Mode   : SHORT SELL - sell first, buy back later (a short option position needs margin)");
+            Console.WriteLine($"  Enter  : sell the first one that {(s.ShortEntryOnRise ? "rises up to" : "falls down to")} {s.EntryLevel}");
+        }
+        else
+        {
+            Console.WriteLine($"  Enter  : buy the first one that rises to {s.EntryLevel}");
+        }
+
+        string closeVerb = s.ShortSell ? "buy back" : "sell";
+        string beyond = s.ShortSell ? "above the lowest" : "below the highest";
+        string never = s.ShortSell ? "never moves up, never above" : "never moves down, never below";
         if (s.TrailingStop)
         {
             int trailing = s.Lots - s.TargetLots;
             if (trailing > 0)
             {
-                Console.WriteLine($"  Exit   : {s.TargetLots} of {s.Lots} lot(s) at {s.TargetPrice}; the other {trailing} have no target and exit at the trailing stop");
-                Console.WriteLine($"  Stop   : {s.StopPrice} for all lots from the entry. After {s.TargetPrice} is reached it trails {s.EffectiveTrailPoints} below the highest price for the remaining lots (never moves down, never below {s.StopPrice})");
+                Console.WriteLine($"  Exit   : {closeVerb} {s.TargetLots} of {s.Lots} lot(s) at {s.TargetLevel}; the other {trailing} have no target and exit at the trailing stop");
+                Console.WriteLine($"  Stop   : {s.StopLevel} for all lots from the entry. After {s.TargetLevel} is reached it trails {s.EffectiveTrailPoints} {beyond} price for the remaining lots ({never} {s.StopLevel})");
             }
             else
             {
-                Console.WriteLine($"  Exit   : all {s.Lots} lot(s) at {s.TargetPrice} (1 lot is not split, so there is nothing left to trail)");
-                Console.WriteLine($"  Stop   : {s.StopPrice}");
+                Console.WriteLine($"  Exit   : {closeVerb} all {s.Lots} lot(s) at {s.TargetLevel} (1 lot is not split, so there is nothing left to trail)");
+                Console.WriteLine($"  Stop   : {s.StopLevel}");
             }
         }
         else
         {
-            Console.WriteLine($"  Exit   : sell at {s.TargetPrice}, or at {s.StopPrice} if it falls that far first");
+            Console.WriteLine($"  Exit   : {closeVerb} at {s.TargetLevel}, or at {s.StopLevel} if it {(s.ShortSell ? "rises" : "falls")} that far first");
         }
 
         Console.WriteLine($"  Size   : {s.Lots} lot(s) x {s.LotSize} = {s.Lots * s.LotSize} qty");
@@ -266,7 +279,7 @@ internal static class StrategyFlow
         using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(userToken);
         scanCts.CancelAfter(TimeSpan.FromSeconds(s.ScanSeconds));
 
-        Console.WriteLine($"Scanning prices for {s.ScanSeconds}s to find premiums in {s.PickMin}-{s.PickMax}...");
+        Console.WriteLine($"Scanning prices for {s.ScanSeconds}s to find premiums in {s.PickLow}-{s.PickHigh}...");
 
         string? failure = null;
 
@@ -276,7 +289,7 @@ internal static class StrategyFlow
             var stream = tickFeed is null
                 ? new SharekhanStreamClient(options, accessToken)
                 : new SharekhanStreamClient(options, accessToken)
-                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+                    { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
 
             using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(scanCts.Token);
             try
@@ -407,10 +420,10 @@ internal static class StrategyFlow
             Console.WriteLine($"({unmatched} ticks could not be matched to a contract and were ignored.)");
         }
 
-        decimal middle = (s.PickMin + s.PickMax) / 2m;
+        decimal middle = (s.PickLow + s.PickHigh) / 2m;
 
         OptionContract? Pick(string type) => contracts
-            .Where(c => c.Type == type && latest.TryGetValue(c.Code, out decimal p) && p >= s.PickMin && p <= s.PickMax)
+            .Where(c => c.Type == type && latest.TryGetValue(c.Code, out decimal p) && p >= s.PickLow && p <= s.PickHigh)
             .OrderBy(c => Math.Abs(latest[c.Code] - middle))
             .FirstOrDefault();
 
@@ -420,7 +433,7 @@ internal static class StrategyFlow
             OptionContract? pick = Pick(type);
             if (pick is null)
             {
-                Console.WriteLine($"No {type} with a premium in {s.PickMin}-{s.PickMax} was seen.");
+                Console.WriteLine($"No {type} with a premium in {s.PickLow}-{s.PickHigh} was seen.");
                 continue;
             }
 
@@ -527,7 +540,7 @@ internal static class StrategyFlow
             var client = tickFeed is null
                 ? new SharekhanStreamClient(options, accessToken)
                 : new SharekhanStreamClient(options, accessToken)
-                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+                    { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
 
             return client.RunAsync(keys, Feed, OnMessage, OnStatus, token);
         }
@@ -719,6 +732,7 @@ internal static class StrategyFlow
         CancellationToken cancellationToken)
     {
         var lastShown = new Dictionary<string, decimal>();
+        bool shortSell = s.ShortSell;
 
         try
         {
@@ -746,26 +760,30 @@ internal static class StrategyFlow
                 decimal stopBefore = engine.CurrentStop;
                 Decision decision = engine.OnTick(code, ltp);
 
-                // The trailing stop only ever moves up; say so each time it does (not on the entry tick itself).
-                if (engine.TrailingActive && decision != Decision.Buy && engine.State is StrategyState.InPosition or StrategyState.Exiting
-                    && engine.CurrentStop > stopBefore)
+                // The trailing stop only ever moves in its protective direction (up, or down when short selling); say so each
+                // time it does (not on the entry tick itself).
+                if (engine.TrailingActive && decision != Decision.Enter && engine.State is StrategyState.InPosition or StrategyState.Exiting
+                    && engine.IsTighter(engine.CurrentStop, stopBefore))
                 {
-                    Console.WriteLine($">>> TRAIL: highest {engine.Highest}, stop raised {stopBefore} -> {engine.CurrentStop}.");
+                    Console.WriteLine(
+                        $">>> TRAIL: {(shortSell ? "lowest" : "highest")} {engine.BestPrice}, stop {(shortSell ? "lowered" : "raised")} {stopBefore} -> {engine.CurrentStop}.");
                 }
 
                 switch (decision)
                 {
-                    case Decision.Buy:
-                        Console.WriteLine($">>> ENTRY: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} rose to {ltp} (trigger {s.EntryPrice}). Buying.");
+                    case Decision.Enter:
+                        Console.WriteLine(shortSell
+                            ? $">>> ENTRY: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} {(s.ShortEntryOnRise ? "rose" : "fell")} to {ltp} (trigger {s.EntryLevel}). Selling short."
+                            : $">>> ENTRY: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} rose to {ltp} (trigger {s.EntryLevel}). Buying.");
 
-                        if (await orders.PlaceAsync(true, contract, s.EntryPrice))
+                        if (await orders.PlaceAsync(!shortSell, true, contract, s.EntryLevel))
                         {
                             engine.EntryPlaced(code);
                             onEntered(code);
                             Console.WriteLine("Entry order sent. Watching for the exit...");
                             if (s.TrailingStop)
                             {
-                                Console.WriteLine($"Stop {s.StopPrice} is active; it starts trailing once the target {s.TargetPrice} is reached.");
+                                Console.WriteLine($"Stop {s.StopLevel} is active; it starts trailing once the target {s.TargetLevel} is reached.");
                             }
                         }
                         else
@@ -775,15 +793,15 @@ internal static class StrategyFlow
                         }
                         break;
 
-                    case Decision.SellTargetPart:
+                    case Decision.ExitTargetPart:
                         Console.WriteLine(
-                            $">>> TARGET: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, target {s.TargetPrice} reached. " +
-                            $"Selling {s.TargetLots} of {s.Lots} lot(s); the other {s.Lots - s.TargetLots} stay open and the trailing stop starts now at {engine.TrailingStopLevel}.");
-                        if (await orders.PlaceAsync(false, contract, s.TargetPrice, SellPart.Target))
+                            $">>> TARGET: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, target {s.TargetLevel} reached. " +
+                            $"{(shortSell ? "Buying back" : "Selling")} {s.TargetLots} of {s.Lots} lot(s); the other {s.Lots - s.TargetLots} stay open and the trailing stop starts now at {engine.TrailingStopLevel}.");
+                        if (await orders.PlaceAsync(shortSell, false, contract, s.TargetLevel, ExitPart.Target))
                         {
                             engine.TargetPartPlaced();
                             Console.WriteLine(
-                                $"Target lots sold. The remaining {s.Lots - s.TargetLots} lot(s) have no target now; they exit when the price falls to the trailing stop ({engine.CurrentStop} or higher).");
+                                $"Target lots {(shortSell ? "bought back" : "sold")}. The remaining {s.Lots - s.TargetLots} lot(s) have no target now; they exit when the price {(shortSell ? "rises" : "falls")} to the trailing stop ({engine.CurrentStop} or {(shortSell ? "lower" : "higher")}).");
                         }
                         else
                         {
@@ -794,19 +812,23 @@ internal static class StrategyFlow
                         }
                         break;
 
-                    case Decision.SellTarget:
-                    case Decision.SellStop:
+                    case Decision.ExitTarget:
+                    case Decision.ExitStop:
                         decimal stopLevel = engine.CurrentStop;
-                        string why = decision == Decision.SellTarget
-                            ? $"target {s.TargetPrice} reached"
-                            : engine.TrailingActive && stopLevel > s.StopPrice
-                                ? $"trailing stop {stopLevel} hit (highest {engine.Highest})"
-                                : $"stop {s.StopPrice} hit";
-                        Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. Selling{(engine.TargetBooked ? " the remaining lot(s)" : "")}.");
-                        // Limit price reference: the target price for a target sell; for a stop sell the fixed stop as before, or
-                        // (trailing stop, after the target) the price that just printed, because a trailing stop sits close to the market.
-                        decimal reference = decision == Decision.SellTarget ? s.TargetPrice : engine.TrailingActive ? ltp : s.StopPrice;
-                        if (await orders.PlaceAsync(false, contract, reference))
+                        string why = decision == Decision.ExitTarget
+                            ? $"target {s.TargetLevel} reached"
+                            : engine.TrailingActive && engine.IsTighter(stopLevel, s.StopLevel)
+                                ? $"trailing stop {stopLevel} hit ({(shortSell ? "lowest" : "highest")} {engine.BestPrice})"
+                                : $"stop {s.StopLevel} hit";
+                        Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. {(shortSell ? "Buying back" : "Selling")}{(engine.TargetBooked ? " the remaining lot(s)" : "")}.");
+                        // Limit price reference: the target price for a target exit. For a stop exit of a bought position the fixed
+                        // stop as before, or (trailing stop, after the target) the price that just printed, because a trailing stop
+                        // sits close to the market. A short position's stop exit always uses the price that just printed: it is a
+                        // buy-back with unlimited risk, so it must not wait at a limit the market has already moved past.
+                        decimal reference = decision == Decision.ExitTarget
+                            ? s.TargetLevel
+                            : engine.TrailingActive || shortSell ? ltp : s.StopLevel;
+                        if (await orders.PlaceAsync(shortSell, false, contract, reference))
                         {
                             engine.Finish();
                             Console.WriteLine("Exit order sent. Strategy complete.");

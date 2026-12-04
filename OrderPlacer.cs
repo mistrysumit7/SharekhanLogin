@@ -7,7 +7,8 @@ namespace SharekhanLogin;
 /// Builds and sends buy/sell orders for an option contract. In DryRun mode (the default) the payload is only printed.
 /// The field names follow Sharekhan's cash-order sample plus the derivative fields; confirm them against the
 /// current order documentation before turning DryRun off.
-/// Every order Sharekhan accepts is repeated by each <see cref="IOrderMirror"/> (Zerodha, Shoonya), all at once.
+/// Every order Sharekhan accepts is repeated by each <see cref="IOrderMirror"/> (Zerodha, Shoonya, Motilal), all at once.
+/// When short selling, the opening order is a SELL and the closing orders are BUYs; the lot arithmetic is the same.
 /// With PlaceSharekhanOrders = false nothing is sent to Sharekhan and the mirrors' orders are the only ones.
 /// </summary>
 internal sealed class OrderPlacer
@@ -22,7 +23,7 @@ internal sealed class OrderPlacer
     private readonly StrategySettings _settings;
     private readonly string _customerId;
     private readonly IReadOnlyList<IOrderMirror> _mirrors;
-    private int _lotsSold; // lots already sold at the target (trailing stop mode), so the final sell only closes the rest
+    private int _lotsClosed; // lots already closed at the target (trailing stop mode), so the final closing order only closes the rest
 
     public OrderPlacer(
         SharekhanApiClient api, StrategySettings settings, string customerId, IReadOnlyList<IOrderMirror>? mirrors = null)
@@ -34,21 +35,23 @@ internal sealed class OrderPlacer
     }
 
     /// <summary>
-    /// Returns true if the order was accepted (or, in dry-run, would have been sent). <paramref name="part"/> only
-    /// matters for a sell: Target sells the target lots only, All sells everything not yet sold.
+    /// Returns true if the order was accepted (or, in dry-run, would have been sent). <paramref name="buy"/> is the side of
+    /// the order and <paramref name="opening"/> says whether it opens the position (a buy normally, a sell when short selling)
+    /// or closes it. <paramref name="part"/> only matters for a closing order: Target closes the target lots only, All closes
+    /// everything not yet closed.
     /// </summary>
-    public async Task<bool> PlaceAsync(bool buy, OptionContract contract, decimal ltp, SellPart part = SellPart.All)
+    public async Task<bool> PlaceAsync(bool buy, bool opening, OptionContract contract, decimal ltp, ExitPart part = ExitPart.All)
     {
-        bool placed = await PlaceCoreAsync(buy, contract, ltp, part);
-        if (placed && !buy && part == SellPart.Target)
+        bool placed = await PlaceCoreAsync(buy, opening, contract, ltp, part);
+        if (placed && !opening && part == ExitPart.Target)
         {
-            _lotsSold = _settings.TargetLots;
+            _lotsClosed = _settings.TargetLots;
         }
 
         return placed;
     }
 
-    private async Task<bool> PlaceCoreAsync(bool buy, OptionContract contract, decimal ltp, SellPart part)
+    private async Task<bool> PlaceCoreAsync(bool buy, bool opening, OptionContract contract, decimal ltp, ExitPart part)
     {
         if (!_settings.PlaceSharekhanOrders)
         {
@@ -61,12 +64,12 @@ internal sealed class OrderPlacer
             }
 
             Console.WriteLine($"Sharekhan order skipped (PlaceSharekhanOrders is false): {(buy ? "BUY" : "SELL")} {contract.TradingSymbol}.");
-            return await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp), part);
+            return await MirrorAllAsync(buy, opening, contract, LimitPrice(buy, ltp), part);
         }
 
-        int lots = buy ? _settings.Lots
-            : part == SellPart.Target ? _settings.TargetLots
-            : _settings.Lots - _lotsSold;
+        int lots = opening ? _settings.Lots
+            : part == ExitPart.Target ? _settings.TargetLots
+            : _settings.Lots - _lotsClosed;
         Dictionary<string, object> body = Build(buy, contract, ltp, lots * _settings.LotSize);
         bool accepted;
 
@@ -101,16 +104,16 @@ internal sealed class OrderPlacer
         // mirrors report their own failures and never throw, so they cannot change the result returned to the strategy.
         if (accepted && _mirrors.Count > 0)
         {
-            await MirrorAllAsync(buy, contract, LimitPrice(buy, ltp), part);
+            await MirrorAllAsync(buy, opening, contract, LimitPrice(buy, ltp), part);
         }
 
         return accepted;
     }
 
     /// <summary>Sends the order to every mirror at the same time. True if at least one of them placed it.</summary>
-    private async Task<bool> MirrorAllAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part)
+    private async Task<bool> MirrorAllAsync(bool buy, bool opening, OptionContract contract, decimal limitPrice, ExitPart part)
     {
-        bool[] results = await Task.WhenAll(_mirrors.Select(m => m.MirrorAsync(buy, contract, limitPrice, part)));
+        bool[] results = await Task.WhenAll(_mirrors.Select(m => m.MirrorAsync(buy, opening, contract, limitPrice, part)));
         return results.Any(placed => placed);
     }
 

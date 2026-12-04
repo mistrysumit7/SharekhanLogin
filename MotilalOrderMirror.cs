@@ -1,18 +1,20 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace SharekhanLogin;
 
 /// <summary>
-/// Repeats every Sharekhan option buy/sell in a Motilal Oswal account. Motilal.cs does the talking (login token, scrip
-/// master, place/cancel order, position book); this class decides what to send and when, and uses NO WebSocket:
+/// Repeats every Sharekhan option order in a Motilal Oswal account (a buy-first strategy, or a short-selling one: sell first,
+/// buy back later). Motilal.cs does the talking (login token, scrip master, place/cancel order, position book); this class
+/// decides what to send and when, and uses NO WebSocket:
 ///   * the option contract is found in Motilal's NSEFO scrip master (loaded once at start-up);
-///   * a buy is a limit order at the same price as the Sharekhan order, for the configured lots (Motilal orders are in lots);
-///   * a SELL is only sent for what this run bought on Motilal, and only for the quantity the position book shows, so the
-///     mirror can never open a short option position by itself;
-///   * with the trailing stop on, the target sell closes only the target lots and the final sell closes the rest;
-///   * before a sell, an unfilled part of the buy order is cancelled.
+///   * the opening order is a limit order at the same price as the Sharekhan order, for the configured lots (Motilal orders
+///     are in lots);
+///   * a closing order (a SELL, or a BUY-back when short selling) is only sent for what this run opened on Motilal, and only
+///     for the quantity the position book shows in that direction, so the mirror can never open a position by itself;
+///   * with the trailing stop on, the target order closes only the target lots and the final one closes the rest;
+///   * before a closing order, an unfilled part of the opening order is cancelled.
 /// A Motilal failure is reported loudly but never stops the strategy.
 /// </summary>
 internal sealed class MotilalOrderMirror : IOrderMirror
@@ -27,11 +29,12 @@ internal sealed class MotilalOrderMirror : IOrderMirror
     private readonly int _fallbackLotSize;
     private readonly bool _dryRun;
 
-    // What this run has bought on Motilal and not yet sold (in lots).
+    // What this run has opened on Motilal and not yet closed (in lots).
     private MotilalOption? _open;
-    private string? _buyOrderId;
-    private int _boughtLots;
-    private bool _soldOut;
+    private string? _openOrderId;
+    private bool _openedShort;     // the position is short (opened by a SELL), so it is closed by BUYs
+    private int _openLots;
+    private bool _closedOut;
 
     private MotilalOrderMirror(
         MotilalConfig cfg, MotilalClient client, List<MotilalOption> options, StrategySettings strategy)
@@ -411,18 +414,18 @@ internal sealed class MotilalOrderMirror : IOrderMirror
     // Orders
     // ----------------------------------------------------------------------------------------------------------------
 
-    public async Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part = SellPart.All)
+    public async Task<bool> MirrorAsync(bool buy, bool opening, OptionContract contract, decimal limitPrice, ExitPart part = ExitPart.All)
     {
         try
         {
-            return buy
-                ? await BuyAsync(contract, limitPrice)
-                : await SellAsync(limitPrice, part);
+            return opening
+                ? await OpenAsync(buy, contract, limitPrice)
+                : await CloseAsync(buy, limitPrice, part);
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"MOTILAL {(buy ? "BUY" : "SELL")} FAILED for {contract.TradingSymbol}: {ex.Message}");
-            if (!buy)
+            Console.Error.WriteLine($"MOTILAL {Verb(buy)} FAILED for {contract.TradingSymbol}: {ex.Message}");
+            if (!opening)
             {
                 Console.Error.WriteLine("Check your Motilal positions and square off manually NOW if needed.");
             }
@@ -431,11 +434,14 @@ internal sealed class MotilalOrderMirror : IOrderMirror
         }
     }
 
-    private async Task<bool> BuyAsync(OptionContract contract, decimal limitPrice)
+    private static string Verb(bool buy) => buy ? "BUY" : "SELL";
+
+    private async Task<bool> OpenAsync(bool buy, OptionContract contract, decimal limitPrice)
     {
+        string verb = Verb(buy);
         if (_open is not null)
         {
-            Console.Error.WriteLine($"Motilal: already holding {_open.Name} from this run; skipping a second buy.");
+            Console.Error.WriteLine($"Motilal: already holding {_open.Name} from this run; skipping a second {verb.ToLowerInvariant()}.");
             return false;
         }
 
@@ -443,13 +449,13 @@ internal sealed class MotilalOrderMirror : IOrderMirror
         if (option is null)
         {
             Console.Error.WriteLine(
-                $"MOTILAL BUY SKIPPED: no Motilal option matches {contract.TradingSymbol} " +
+                $"MOTILAL {verb} SKIPPED: no Motilal option matches {contract.TradingSymbol} " +
                 $"({_underlying} {contract.Type} {contract.Strike} expiring {contract.Expiry:dd-MMM-yyyy}).");
             return false;
         }
 
         int lotSize = LotSizeOf(option);
-        Console.WriteLine($"Motilal: BUY {option.Name} x {_lots} lot(s) = {_lots * lotSize} qty ({PriceText(limitPrice)}).");
+        Console.WriteLine($"Motilal: {verb} {option.Name} x {_lots} lot(s) = {_lots * lotSize} qty ({PriceText(limitPrice)}).");
 
         if (_dryRun)
         {
@@ -457,67 +463,74 @@ internal sealed class MotilalOrderMirror : IOrderMirror
         }
         else
         {
-            (MotilalReply reply, string? orderId) = await _client.PlaceOrderAsync(option.ScripCode, true, _lots, limitPrice);
+            (MotilalReply reply, string? orderId) = await _client.PlaceOrderAsync(option.ScripCode, buy, _lots, limitPrice);
             if (!reply.Ok)
             {
-                Console.Error.WriteLine($"MOTILAL BUY FAILED for {contract.TradingSymbol}: {reply.Describe()}");
+                Console.Error.WriteLine($"MOTILAL {verb} FAILED for {contract.TradingSymbol}: {reply.Describe()}");
                 return false;
             }
 
-            _buyOrderId = orderId;
-            Console.WriteLine($"Motilal: buy order accepted (order id {orderId ?? "?"}).");
+            _openOrderId = orderId;
+            Console.WriteLine($"Motilal: {verb.ToLowerInvariant()} order accepted (order id {orderId ?? "?"}).");
         }
 
         _open = option;
-        _boughtLots = _lots;
-        _soldOut = false;
+        _openedShort = !buy;
+        _openLots = _lots;
+        _closedOut = false;
         return true;
     }
 
-    private async Task<bool> SellAsync(decimal limitPrice, SellPart part)
+    /// <summary>
+    /// Closes (part of) what this run opened: a SELL for a bought position, a BUY-back for a short one
+    /// (<paramref name="buy"/> is true then). The quantity is capped by what the account really holds in that direction.
+    /// </summary>
+    private async Task<bool> CloseAsync(bool buy, decimal limitPrice, ExitPart part)
     {
+        string verb = Verb(buy);
+        string opened = buy ? "short sell" : "buy";
         if (_open is null)
         {
-            if (_soldOut)
+            if (_closedOut)
             {
-                Console.WriteLine("Motilal: this run's position is already sold in full; nothing more to sell.");
+                Console.WriteLine($"Motilal: this run's position is already {(buy ? "bought back" : "sold")} in full; nothing more to {(buy ? "buy back" : "sell")}.");
                 return true;
             }
 
             Console.Error.WriteLine(
-                "Motilal: nothing to sell, because this run has no mirrored Motilal buy. " +
-                "Skipping so that no short position is opened by accident.");
+                $"Motilal: nothing to {(buy ? "buy back" : "sell")}, because this run has no mirrored Motilal {opened}. " +
+                $"Skipping so that no {(buy ? "long" : "short")} position is opened by accident.");
             return false;
         }
 
         MotilalOption option = _open;
 
-        // Target part: half of this account's lots (rounded up). Otherwise everything still held.
-        int wanted = part == SellPart.Target
-            ? Math.Min(_boughtLots, LotSplit.TargetLots(_lots))
-            : _boughtLots;
+        // Target part: half of this account's lots (rounded up). Otherwise everything still open.
+        int wanted = part == ExitPart.Target
+            ? Math.Min(_openLots, LotSplit.TargetLots(_lots))
+            : _openLots;
 
         if (_dryRun)
         {
-            Console.WriteLine($"[DRY RUN] Motilal would SELL {option.Name} x {wanted} lot(s){PartText(part)} ({PriceText(limitPrice)}).");
-            Remaining(_boughtLots - wanted);
+            Console.WriteLine($"[DRY RUN] Motilal would {verb} {option.Name} x {wanted} lot(s){PartText(part)} ({PriceText(limitPrice)}).");
+            Remaining(_openLots - wanted);
             return true;
         }
 
-        // If the buy limit order is still resting, stop it from filling after we have decided to exit.
+        // If the opening limit order is still resting, stop it from filling after we have decided to exit.
         // "Already traded" is the normal case, so a failure here is expected and ignored.
-        if (_buyOrderId is not null)
+        if (_openOrderId is not null)
         {
-            string buyOrderId = _buyOrderId;
-            _buyOrderId = null; // only once: a retried sell must not cancel again
-            MotilalReply cancel = await _client.CancelOrderAsync(buyOrderId);
+            string openOrderId = _openOrderId;
+            _openOrderId = null; // only once: a retried exit must not cancel again
+            MotilalReply cancel = await _client.CancelOrderAsync(openOrderId);
             if (cancel.Ok)
             {
-                Console.WriteLine("Motilal: cancelled the unfilled part of the buy order.");
+                Console.WriteLine($"Motilal: cancelled the unfilled part of the {opened} order.");
             }
         }
 
-        // The position book is what stops a sell from opening a short position, so a hiccup is retried briefly.
+        // The position book is what stops a closing order from opening a position the other way, so a hiccup is retried briefly.
         decimal? netUnits = null;
         string readError = "";
         for (int attempt = 1; attempt <= MaxPositionReads && netUnits is null; attempt++)
@@ -548,19 +561,20 @@ internal sealed class MotilalOrderMirror : IOrderMirror
         if (netUnits is null)
         {
             Console.Error.WriteLine(
-                $"MOTILAL SELL NOT SENT: the position book could not be read ({readError}), so the quantity held in {option.Name} is unknown. " +
+                $"MOTILAL {verb} NOT SENT: the position book could not be read ({readError}), so the quantity held in {option.Name} is unknown. " +
                 "Check your Motilal positions and square off manually NOW if needed.");
             return false;
         }
 
         int lotSize = LotSizeOf(option);
-        decimal units = _cfg.PositionInLots ? netUnits.Value * lotSize : netUnits.Value;
+        decimal netInUnits = _cfg.PositionInLots ? netUnits.Value * lotSize : netUnits.Value;
+        decimal units = _openedShort ? -netInUnits : netInUnits; // a short position is bought minus sold < 0
         int heldLots = (int)(units / lotSize);
 
         if (units > 0 && heldLots == 0)
         {
             Console.Error.WriteLine(
-                $"MOTILAL SELL NOT SENT: the position book shows {netUnits.Value} in {option.Name}, which is less than one lot ({lotSize}). " +
+                $"MOTILAL {verb} NOT SENT: the position book shows {netUnits.Value} in {option.Name}, which is less than one lot ({lotSize}). " +
                 "If your account reports positions in lots, set Motilal:PositionInLots to true. " +
                 "Check your Motilal positions and square off manually NOW if needed.");
             return false;
@@ -569,24 +583,24 @@ internal sealed class MotilalOrderMirror : IOrderMirror
         int lots = Math.Min(heldLots, wanted);
         if (lots <= 0)
         {
-            Console.WriteLine($"Motilal: no open quantity in {option.Name} (the buy was not filled), so there is nothing to sell.");
+            Console.WriteLine($"Motilal: no open {(_openedShort ? "short " : "")}quantity in {option.Name} (the {opened} was not filled), so there is nothing to {(buy ? "buy back" : "sell")}.");
             ClearPosition();
             return true;
         }
 
-        Console.WriteLine($"Motilal: SELL {option.Name} x {lots} lot(s) = {lots * lotSize} qty{PartText(part)} ({PriceText(limitPrice)}).");
-        (MotilalReply sell, string? orderId) = await _client.PlaceOrderAsync(option.ScripCode, false, lots, limitPrice);
-        if (!sell.Ok)
+        Console.WriteLine($"Motilal: {verb} {option.Name} x {lots} lot(s) = {lots * lotSize} qty{PartText(part)} ({PriceText(limitPrice)}).");
+        (MotilalReply close, string? orderId) = await _client.PlaceOrderAsync(option.ScripCode, buy, lots, limitPrice);
+        if (!close.Ok)
         {
-            Console.Error.WriteLine($"MOTILAL SELL FAILED for {option.Name}: {sell.Describe()}");
+            Console.Error.WriteLine($"MOTILAL {verb} FAILED for {option.Name}: {close.Describe()}");
             Console.Error.WriteLine("Check your Motilal positions and square off manually NOW if needed.");
             return false;
         }
 
-        Console.WriteLine($"Motilal: sell order accepted (order id {orderId ?? "?"}).");
+        Console.WriteLine($"Motilal: {verb.ToLowerInvariant()} order accepted (order id {orderId ?? "?"}).");
 
-        // What is left is what the account holds (never more than this run bought) minus what was just sold.
-        Remaining(Math.Max(0, Math.Min(heldLots, _boughtLots) - lots));
+        // What is left is what the account holds (never more than this run opened) minus what was just closed.
+        Remaining(Math.Max(0, Math.Min(heldLots, _openLots) - lots));
         return true;
     }
 
@@ -599,16 +613,16 @@ internal sealed class MotilalOrderMirror : IOrderMirror
 
     private int LotSizeOf(MotilalOption option) => option.MarketLot > 0 ? option.MarketLot : _fallbackLotSize;
 
-    private static string PartText(SellPart part) => part == SellPart.Target ? " (target lots only)" : "";
+    private static string PartText(ExitPart part) => part == ExitPart.Target ? " (target lots only)" : "";
 
     private static string PriceText(decimal limitPrice) => $"LIMIT {limitPrice.ToString("0.00", CultureInfo.InvariantCulture)}";
 
-    /// <summary>Records what is still held after a sell (in lots); nothing left means the position is closed.</summary>
+    /// <summary>Records what is still open after a closing order (in lots); nothing left means the position is closed.</summary>
     private void Remaining(int lots)
     {
         if (lots > 0)
         {
-            _boughtLots = lots;
+            _openLots = lots;
         }
         else
         {
@@ -619,8 +633,8 @@ internal sealed class MotilalOrderMirror : IOrderMirror
     private void ClearPosition()
     {
         _open = null;
-        _buyOrderId = null;
-        _boughtLots = 0;
-        _soldOut = true;
+        _openOrderId = null;
+        _openLots = 0;
+        _closedOut = true;
     }
 }

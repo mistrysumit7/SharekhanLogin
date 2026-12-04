@@ -1,18 +1,20 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Globalization;
 using SharekhanLogin.Mirroring;
 
 namespace SharekhanLogin;
 
 /// <summary>
-/// Repeats every Sharekhan option buy/sell in a Shoonya account. Shoonya.cs does the talking (login, option chain, place
-/// and cancel order, position book); this class decides what to send and when, and does NOT use any WebSocket:
+/// Repeats every Sharekhan option order in a Shoonya account (a buy-first strategy, or a short-selling one: sell first, buy
+/// back later). Shoonya.cs does the talking (login, option chain, place and cancel order, position book); this class decides
+/// what to send and when, and does NOT use any WebSocket:
 ///   * the contract is looked up through Shoonya's option chain, ahead of time when the strategy has picked its options
 ///     (and again when the order is due if that lookup failed);
-///   * a buy is a limit order at the same price as the Sharekhan order, for the configured lots of Shoonya's own lot size;
-///   * a SELL is only sent for a position this run bought on Shoonya, and only for the quantity the position book shows,
-///     so a mirror can never open a short option position by itself;
-///   * on exit, any unfilled part of the buy order is cancelled first.
+///   * the opening order is a limit order at the same price as the Sharekhan order, for the configured lots of Shoonya's own
+///     lot size;
+///   * a closing order (a SELL, or a BUY-back when short selling) is only sent for a position this run opened on Shoonya, and
+///     only for the quantity the position book shows in that direction, so a mirror can never open a position by itself;
+///   * on exit, any unfilled part of the opening order is cancelled first.
 /// A Shoonya failure is reported loudly but never stops the strategy.
 /// </summary>
 internal sealed class ShoonyaOrderMirror : IOrderMirror
@@ -31,12 +33,13 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
     // Shoonya's twin of each Sharekhan contract (by scrip code); only successful lookups are kept.
     private readonly ConcurrentDictionary<string, OptionQuote> _found = new();
 
-    // What this run has bought on Shoonya and not yet sold.
+    // What this run has opened on Shoonya and not yet closed.
     private string? _openSymbol;
-    private string? _buyOrderNo;
-    private int _boughtQuantity;   // bought and not yet sold; goes down when only the target lots are sold
-    private int _boughtLotSize;
-    private bool _soldOut;         // this run's position was sold in full (so a later sell has nothing left to do)
+    private string? _openOrderNo;
+    private bool _openedShort;     // the position is short (opened by a SELL), so it is closed by BUYs
+    private int _openQuantity;     // opened and not yet closed; goes down when only the target lots are closed
+    private int _openLotSize;
+    private bool _closedOut;       // this run's position was closed in full (so a later closing order has nothing left to do)
 
     public ShoonyaOrderMirror(ShoonyaConfig cfg, ShoonyaClient client, StrategySettings strategy)
     {
@@ -173,18 +176,18 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         }
     }
 
-    public async Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part = SellPart.All)
+    public async Task<bool> MirrorAsync(bool buy, bool opening, OptionContract contract, decimal limitPrice, ExitPart part = ExitPart.All)
     {
         try
         {
-            return buy
-                ? await BuyAsync(contract, limitPrice)
-                : await SellAsync(limitPrice, part);
+            return opening
+                ? await OpenAsync(buy, contract, limitPrice)
+                : await CloseAsync(buy, limitPrice, part);
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"SHOONYA {(buy ? "BUY" : "SELL")} FAILED for {contract.TradingSymbol}: {ex.Message}");
-            if (!buy)
+            Console.Error.WriteLine($"SHOONYA {Verb(buy)} FAILED for {contract.TradingSymbol}: {ex.Message}");
+            if (!opening)
             {
                 Console.Error.WriteLine("Check your Shoonya positions and square off manually NOW if needed.");
             }
@@ -193,11 +196,14 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         }
     }
 
-    private async Task<bool> BuyAsync(OptionContract contract, decimal limitPrice)
+    private static string Verb(bool buy) => buy ? "BUY" : "SELL";
+
+    private async Task<bool> OpenAsync(bool buy, OptionContract contract, decimal limitPrice)
     {
+        string verb = Verb(buy);
         if (_openSymbol is not null)
         {
-            Console.Error.WriteLine($"Shoonya: already holding {_openSymbol} from this run; skipping a second buy.");
+            Console.Error.WriteLine($"Shoonya: already holding {_openSymbol} from this run; skipping a second {verb.ToLowerInvariant()}.");
             return false;
         }
 
@@ -205,13 +211,13 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         if (option is null)
         {
             Console.Error.WriteLine(
-                $"SHOONYA BUY SKIPPED: Shoonya's option chain has no contract matching {contract.TradingSymbol} " +
+                $"SHOONYA {verb} SKIPPED: Shoonya's option chain has no contract matching {contract.TradingSymbol} " +
                 $"({_underlying} {contract.Type} {contract.Strike} expiring {contract.Expiry:dd-MMM-yyyy}).");
             return false;
         }
 
         int quantity = _lots * (option.LotSize > 0 ? option.LotSize : _fallbackLotSize);
-        Console.WriteLine($"Shoonya: BUY {option.Tsym} x {quantity} ({_lots} lot(s), {PriceText(limitPrice)}).");
+        Console.WriteLine($"Shoonya: {verb} {option.Tsym} x {quantity} ({_lots} lot(s), {PriceText(limitPrice)}).");
 
         if (_dryRun)
         {
@@ -219,119 +225,127 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         }
         else
         {
-            MirrorResult result = await _sender.PlaceAsync(Order(contract, option.Tsym, Side.Buy, quantity, limitPrice));
+            MirrorResult result = await _sender.PlaceAsync(Order(contract, option.Tsym, buy ? Side.Buy : Side.Sell, quantity, limitPrice));
             if (!result.Success)
             {
-                Console.Error.WriteLine($"SHOONYA BUY FAILED for {contract.TradingSymbol}: {result.Error}");
+                Console.Error.WriteLine($"SHOONYA {verb} FAILED for {contract.TradingSymbol}: {result.Error}");
                 return false;
             }
 
-            _buyOrderNo = result.OrderId;
-            Console.WriteLine($"Shoonya: buy order accepted (order no {result.OrderId ?? "?"}).");
+            _openOrderNo = result.OrderId;
+            Console.WriteLine($"Shoonya: {verb.ToLowerInvariant()} order accepted (order no {result.OrderId ?? "?"}).");
         }
 
         _openSymbol = option.Tsym;
-        _boughtQuantity = quantity;
-        _boughtLotSize = option.LotSize > 0 ? option.LotSize : _fallbackLotSize;
-        _soldOut = false;
+        _openedShort = !buy;
+        _openQuantity = quantity;
+        _openLotSize = option.LotSize > 0 ? option.LotSize : _fallbackLotSize;
+        _closedOut = false;
         return true;
     }
 
-    private async Task<bool> SellAsync(decimal limitPrice, SellPart part)
+    /// <summary>
+    /// Closes (part of) what this run opened: a SELL for a bought position, a BUY-back for a short one
+    /// (<paramref name="buy"/> is true then). The quantity is capped by what the account really holds in that direction.
+    /// </summary>
+    private async Task<bool> CloseAsync(bool buy, decimal limitPrice, ExitPart part)
     {
+        string verb = Verb(buy);
+        string opened = buy ? "short sell" : "buy";
         if (_openSymbol is null)
         {
-            if (_soldOut)
+            if (_closedOut)
             {
-                Console.WriteLine("Shoonya: this run's position is already sold in full; nothing more to sell.");
+                Console.WriteLine($"Shoonya: this run's position is already {(buy ? "bought back" : "sold")} in full; nothing more to {(buy ? "buy back" : "sell")}.");
                 return true;
             }
 
             Console.Error.WriteLine(
-                "Shoonya: nothing to sell, because this run has no mirrored Shoonya buy. " +
-                "Skipping so that no short position is opened by accident.");
+                $"Shoonya: nothing to {(buy ? "buy back" : "sell")}, because this run has no mirrored Shoonya {opened}. " +
+                $"Skipping so that no {(buy ? "long" : "short")} position is opened by accident.");
             return false;
         }
 
         string symbol = _openSymbol;
 
-        // Target part: half of this account's lots (rounded up). Otherwise everything still held.
-        int wanted = part == SellPart.Target
-            ? Math.Min(_boughtQuantity, LotSplit.TargetLots(_lots) * _boughtLotSize)
-            : _boughtQuantity;
+        // Target part: half of this account's lots (rounded up). Otherwise everything still open.
+        int wanted = part == ExitPart.Target
+            ? Math.Min(_openQuantity, LotSplit.TargetLots(_lots) * _openLotSize)
+            : _openQuantity;
 
         if (_dryRun)
         {
-            Console.WriteLine($"[DRY RUN] Shoonya would SELL {symbol} x {wanted}{PartText(part)} ({PriceText(limitPrice)}).");
-            Remaining(_boughtQuantity - wanted);
+            Console.WriteLine($"[DRY RUN] Shoonya would {verb} {symbol} x {wanted}{PartText(part)} ({PriceText(limitPrice)}).");
+            Remaining(_openQuantity - wanted);
             return true;
         }
 
-        // If the buy limit order is still resting, stop it from filling after we have decided to exit.
+        // If the opening limit order is still resting, stop it from filling after we have decided to exit.
         // "Already complete" is the normal case, so a failure here is expected and ignored.
-        if (_buyOrderNo is not null)
+        if (_openOrderNo is not null)
         {
-            string buyOrderNo = _buyOrderNo;
-            _buyOrderNo = null; // only once: a retried sell must not cancel again
-            MirrorResult cancel = await _client.CancelOrderAsync(buyOrderNo);
+            string openOrderNo = _openOrderNo;
+            _openOrderNo = null; // only once: a retried exit must not cancel again
+            MirrorResult cancel = await _client.CancelOrderAsync(openOrderNo);
             if (cancel.Success)
             {
-                Console.WriteLine("Shoonya: cancelled the unfilled part of the buy order.");
+                Console.WriteLine($"Shoonya: cancelled the unfilled part of the {opened} order.");
             }
         }
 
-        // The position book is what stops a sell from opening a short position, so a hiccup is retried briefly.
-        int? held = null;
-        for (int attempt = 1; attempt <= 3 && held is null; attempt++)
+        // The position book is what stops a closing order from opening a position the other way, so a hiccup is retried briefly.
+        int? net = null;
+        for (int attempt = 1; attempt <= 3 && net is null; attempt++)
         {
-            held = await _client.GetNetQuantityAsync(Exchange, symbol, _cfg.ToProductKind());
-            if (held is null && attempt < 3)
+            net = await _client.GetNetQuantityAsync(Exchange, symbol, _cfg.ToProductKind());
+            if (net is null && attempt < 3)
             {
                 await Task.Delay(400);
             }
         }
 
-        if (held is null)
+        if (net is null)
         {
             Console.Error.WriteLine(
-                $"SHOONYA SELL NOT SENT: the position book could not be read, so the quantity held in {symbol} is unknown. " +
+                $"SHOONYA {verb} NOT SENT: the position book could not be read, so the quantity held in {symbol} is unknown. " +
                 "Check your Shoonya positions and square off manually NOW if needed.");
             return false;
         }
 
-        int quantity = Math.Min(held.Value, wanted);
+        int held = _openedShort ? -net.Value : net.Value; // a short position shows as a negative net quantity
+        int quantity = Math.Min(held, wanted);
         if (quantity <= 0)
         {
-            Console.WriteLine($"Shoonya: no open quantity in {symbol} (the buy was not filled), so there is nothing to sell.");
+            Console.WriteLine($"Shoonya: no open {(_openedShort ? "short " : "")}quantity in {symbol} (the {opened} was not filled), so there is nothing to {(buy ? "buy back" : "sell")}.");
             ClearPosition();
             return true;
         }
 
-        Console.WriteLine($"Shoonya: SELL {symbol} x {quantity}{PartText(part)} ({PriceText(limitPrice)}).");
+        Console.WriteLine($"Shoonya: {verb} {symbol} x {quantity}{PartText(part)} ({PriceText(limitPrice)}).");
         MirrorResult result = await _sender.PlaceAsync(
-            Order(null, symbol, Side.Sell, quantity, limitPrice));
+            Order(null, symbol, buy ? Side.Buy : Side.Sell, quantity, limitPrice));
         if (!result.Success)
         {
-            Console.Error.WriteLine($"SHOONYA SELL FAILED for {symbol}: {result.Error}");
+            Console.Error.WriteLine($"SHOONYA {verb} FAILED for {symbol}: {result.Error}");
             Console.Error.WriteLine("Check your Shoonya positions and square off manually NOW if needed.");
             return false;
         }
 
-        Console.WriteLine($"Shoonya: sell order accepted (order no {result.OrderId ?? "?"}).");
+        Console.WriteLine($"Shoonya: {verb.ToLowerInvariant()} order accepted (order no {result.OrderId ?? "?"}).");
 
-        // What is left is what the account holds (never more than this run bought) minus what was just sold.
-        Remaining(Math.Max(0, Math.Min(held.Value, _boughtQuantity) - quantity));
+        // What is left is what the account holds (never more than this run opened) minus what was just closed.
+        Remaining(Math.Max(0, Math.Min(held, _openQuantity) - quantity));
         return true;
     }
 
-    private static string PartText(SellPart part) => part == SellPart.Target ? " (target lots only)" : "";
+    private static string PartText(ExitPart part) => part == ExitPart.Target ? " (target lots only)" : "";
 
-    /// <summary>Records what is still held after a sell; nothing left means the position is closed.</summary>
+    /// <summary>Records what is still open after a closing order; nothing left means the position is closed.</summary>
     private void Remaining(int quantity)
     {
         if (quantity > 0)
         {
-            _boughtQuantity = quantity;
+            _openQuantity = quantity;
         }
         else
         {
@@ -378,8 +392,8 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
     private void ClearPosition()
     {
         _openSymbol = null;
-        _buyOrderNo = null;
-        _boughtQuantity = 0;
-        _soldOut = true;
+        _openOrderNo = null;
+        _openQuantity = 0;
+        _closedOut = true;
     }
 }

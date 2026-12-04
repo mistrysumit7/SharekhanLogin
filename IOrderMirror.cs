@@ -1,9 +1,9 @@
-﻿namespace SharekhanLogin;
+namespace SharekhanLogin;
 
-/// <summary>Which part of the position a sell order closes.</summary>
-internal enum SellPart
+/// <summary>Which part of the position a closing order (a sell, or a buy-back when short selling) closes.</summary>
+internal enum ExitPart
 {
-    /// <summary>Everything still held.</summary>
+    /// <summary>Everything still open.</summary>
     All,
 
     /// <summary>
@@ -15,7 +15,7 @@ internal enum SellPart
 
 internal static class LotSplit
 {
-    /// <summary>Lots sold at the target: half of them, rounded up (5 lots: 3 at the target, 2 trail). One lot is not split.</summary>
+    /// <summary>Lots closed at the target: half of them, rounded up (5 lots: 3 at the target, 2 trail). One lot is not split.</summary>
     public static int TargetLots(int lots) => lots >= 2 ? (lots + 1) / 2 : lots;
 }
 
@@ -37,10 +37,12 @@ internal interface IOrderMirror
     Task PrepareAsync(IReadOnlyList<OptionContract> contracts);
 
     /// <summary>
-    /// Repeats one buy or sell at <paramref name="limitPrice"/>. Returns true when the order was sent (or would have
-    /// been, in a dry run) or when there was nothing to do; false when it was not placed.
-    /// <paramref name="part"/> only matters for a sell: <see cref="SellPart.Target"/> sells the target lots (half of this
-    /// account's lots, rounded up), <see cref="SellPart.All"/> sells whatever is still held.
+    /// Repeats one order at <paramref name="limitPrice"/>. <paramref name="buy"/> is the side of the order; <paramref name="opening"/>
+    /// says whether it opens the position (a buy normally, a sell when short selling) or closes it. Returns true when the
+    /// order was sent (or would have been, in a dry run) or when there was nothing to do; false when it was not placed.
+    /// <paramref name="part"/> only matters for a closing order: <see cref="ExitPart.Target"/> closes the target lots (half of
+    /// this account's lots, rounded up), <see cref="ExitPart.All"/> closes whatever is still open. A closing order only ever
+    /// closes what this run opened in the account, so a mirror can never open a position of its own by mistake.
     /// </summary>
-    Task<bool> MirrorAsync(bool buy, OptionContract contract, decimal limitPrice, SellPart part = SellPart.All);
+    Task<bool> MirrorAsync(bool buy, bool opening, OptionContract contract, decimal limitPrice, ExitPart part = ExitPart.All);
 }

@@ -16,49 +16,80 @@ public sealed class StrategySettings
     /// </summary>
     public bool PlaceSharekhanOrders { get; set; } = true;
 
+    public int Lots { get; set; } = 1;//Only change this
+
     public string Underlying { get; set; } = "NIFTY";
 
     /// <summary>Candidate premium band: pick the CE and the PE whose price is inside it (closest to the middle).</summary>
-    public decimal PickMin { get; set; } = 280;
-    public decimal PickMax { get; set; } = 310m;
+    public decimal PickMin { get; set; } = 150m;
+    public decimal PickMax { get; set; } = 180m;
 
     /// <summary>Optional strike window, to limit how many instruments are subscribed during the scan.</summary>
     public int? StrikeFrom { get; set; } = 25000;
     public int? StrikeTo { get; set; } = 27000;
 
     /// <summary>Buy when a picked option's price crosses up through this level.</summary>
-    public decimal EntryPrice { get; set; } = 327m;
+    public decimal EntryPrice { get; set; } = 181m;
 
     /// <summary>Sell (take profit) at or above this level.</summary>
-    public decimal TargetPrice { get; set; } = 333;
+    public decimal TargetPrice { get; set; } = 186; //important
+     
+    public decimal StopPrice { get; set; } = 150;  //important
+
+    /// </summary>
+    public bool TrailingStop { get; set; } = true; 
+
+    public decimal? TrailingStopPoints { get; set; } = 5;
+    
+
+
+
+    public bool ShortSell { get; set; } = false;
+
+    /// <summary>Short selling: candidate premium band. Choose it above ShortEntryPrice when the entry is a fall to that price.</summary>
+    public decimal ShortPickMin { get; set; } = 60m;
+    public decimal ShortPickMax { get; set; } = 70m;
 
     /// <summary>
-    /// Sell (square off) at or below this level while in the position. Always active, from the moment of the entry, in every
-    /// mode. With TrailingStop on, once the target is reached this is the lowest the trailing stop can ever be.
+    /// Short selling: sell when a picked option's price falls down through this level (or, with ShortEntryOnRise, rises up to it).
     /// </summary>
-    public decimal StopPrice { get; set; } = 319;
+    public decimal ShortEntryPrice { get; set; } = 64m;
+
+    /// <summary>When true, the short entry is a rise up to ShortEntryPrice (selling a rally) instead of a fall down to it.</summary>
+    public bool ShortEntryOnRise { get; set; } = false;
+
+    /// <summary>Short selling: buy back (take profit) at or below this level. Must be below ShortEntryPrice.</summary>
+    public decimal ShortTargetPrice { get; set; } = 55m;
+
+    /// <summary>
+    /// Short selling: buy back (square off) at or above this level while in the position. Always active, from the moment of the
+    /// entry. With TrailingStop on, after the target this is the highest the trailing stop can ever be. Must be above ShortEntryPrice.
+    /// </summary>
+    public decimal ShortStopPrice { get; set; } = 75m;
+
+    // The values the strategy really uses: the normal ones, or the Short* ones when ShortSell is on.
+    public decimal PickLow => ShortSell ? ShortPickMin : PickMin;
+    public decimal PickHigh => ShortSell ? ShortPickMax : PickMax;
+    public decimal EntryLevel => ShortSell ? ShortEntryPrice : EntryPrice;
+    public decimal TargetLevel => ShortSell ? ShortTargetPrice : TargetPrice;
+    public decimal StopLevel => ShortSell ? ShortStopPrice : StopPrice;
 
     /// <summary>
     /// When true the stop starts trailing only AFTER the target is reached. Until then the fixed StopPrice protects all the
     /// lots. At TargetPrice half of the lots are sold (rounded up: 5 lots gives 3); the stop then sits TrailingStopPoints
     /// below the highest price reached for the rest, never moves down and never goes below StopPrice. With 1 lot (not split)
     /// the target sells it all, so only the fixed StopPrice applies.
-    /// When false (the default) the whole position is sold at the target or at the fixed StopPrice, as before.
-    /// </summary>
-    public bool TrailingStop { get; set; } = true;
+    /// Short selling is the mirror image: half of the lots are bought back at ShortTargetPrice, then the stop sits
+    /// TrailingStopPoints above the lowest price reached, never moves up and never goes above ShortStopPrice.
+    /// When false (the default) the whole position is closed at the target or at the fixed stop, as before.
+  
 
-    /// <summary>
-    /// How far below the highest price the trailing stop sits, in premium points. Null means EntryPrice - StopPrice, which
-    /// is a wide gap with the usual StopPrice; set a small value here for a tight trailing stop.
-    /// </summary>
-    public decimal? TrailingStopPoints { get; set; } = 6;
-
-    public decimal EffectiveTrailPoints => TrailingStopPoints ?? (EntryPrice - StopPrice);
+    public decimal EffectiveTrailPoints => TrailingStopPoints ?? Math.Abs(EntryLevel - StopLevel);
 
     /// <summary>Lots sold at TargetPrice: all of them, or half (rounded up) when TrailingStop is on.</summary>
     public int TargetLots => TrailingStop ? LotSplit.TargetLots(Lots) : Lots;
 
-    public int Lots { get; set; } = 2;//Only change this
+  
 
     /// <summary>Contracts per lot. Check the current NIFTY lot size; NSE revises it from time to time.</summary>
     public int LotSize { get; set; } = 65;
@@ -77,11 +108,21 @@ public sealed class StrategySettings
     /// <summary>Returns a readable problem description, or null if the settings are usable.</summary>
     public string? Validate()
     {
-        if (PickMin > PickMax) return "PickMin must not be above PickMax.";
-        if (!(StopPrice < EntryPrice && EntryPrice < TargetPrice))
-            return "Need StopPrice < EntryPrice < TargetPrice.";
+        if (ShortSell)
+        {
+            if (ShortPickMin > ShortPickMax) return "ShortPickMin must not be above ShortPickMax.";
+            if (!(ShortTargetPrice < ShortEntryPrice && ShortEntryPrice < ShortStopPrice))
+                return "Short selling needs ShortTargetPrice < ShortEntryPrice < ShortStopPrice.";
+        }
+        else
+        {
+            if (PickMin > PickMax) return "PickMin must not be above PickMax.";
+            if (!(StopPrice < EntryPrice && EntryPrice < TargetPrice))
+                return "Need StopPrice < EntryPrice < TargetPrice.";
+        }
+
         if (Lots <= 0 || LotSize <= 0) return "Lots and LotSize must be positive.";
-        if (TrailingStopPoints is <= 0) return "TrailingStopPoints must be positive (or leave it unset to use EntryPrice - StopPrice).";
+        if (TrailingStopPoints is <= 0) return "TrailingStopPoints must be positive (or leave it unset to use the distance between the entry and the stop).";
         if (ScanSeconds <= 0) return "ScanSeconds must be positive.";
         if (string.IsNullOrWhiteSpace(Underlying)) return "Underlying is empty.";
         return null;
