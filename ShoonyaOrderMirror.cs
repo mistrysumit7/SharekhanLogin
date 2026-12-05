@@ -33,6 +33,15 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
     // Shoonya's twin of each Sharekhan contract (by scrip code); only successful lookups are kept.
     private readonly ConcurrentDictionary<string, OptionQuote> _found = new();
 
+    // The contract cache (see ContractCache): the options already looked up today, saved so that a later run does not ask
+    // Shoonya for them again. Unlike the other brokers there is no whole list to download: each picked contract is one lookup,
+    // so the saved list grows by the contracts each run needs.
+    private readonly bool _useCache;
+    private readonly string _cacheName;
+    private readonly object _cacheLock = new();
+    private List<OptionQuote>? _saved;
+    private readonly ConcurrentDictionary<string, bool> _fromSaved = new();
+
     // What this run has opened on Shoonya and not yet closed.
     private string? _openSymbol;
     private string? _openOrderNo;
@@ -50,6 +59,8 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         _lots = cfg.Lots ?? strategy.Lots;
         _fallbackLotSize = strategy.LotSize;
         _dryRun = strategy.DryRun || cfg.DryRun;
+        _useCache = strategy.UseContractCache;
+        _cacheName = $"shoonya_NFO_{_underlying.ToUpperInvariant()}";
     }
 
     public string Name => "Shoonya";
@@ -167,7 +178,8 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
                 Console.WriteLine(option is null
                     ? $"Shoonya: no option found yet for {contract.TradingSymbol} {contract.Strike} {contract.Type}; " +
                       "it will be looked up again when the order is due."
-                    : $"Shoonya: {contract.Type} {contract.Strike} -> {option.Tsym} (lot size {option.LotSize}).");
+                    : $"Shoonya: {contract.Type} {contract.Strike} -> {option.Tsym} (lot size {option.LotSize})" +
+                      (_fromSaved.ContainsKey(contract.Code) ? " from today's saved list." : "."));
             }));
         }
         catch (Exception ex)
@@ -377,13 +389,78 @@ internal sealed class ShoonyaOrderMirror : IOrderMirror
         }
 
         string seed = ShoonyaSymbols.Build(_underlying, contract.Expiry, contract.Type, contract.Strike);
+
+        // Looked up earlier today: no need to ask Shoonya again.
+        OptionQuote? saved = SavedOption(seed);
+        if (saved is not null)
+        {
+            _found[contract.Code] = saved;
+            _fromSaved[contract.Code] = true;
+            return saved;
+        }
+
         OptionQuote? option = await _client.ResolveOptionAsync(Exchange, seed, contract.Strike, contract.Type);
         if (option is not null)
         {
             _found[contract.Code] = option;
+            Remember(option);
         }
 
         return option;
+    }
+
+    /// <summary>The option called <paramref name="tsym"/> from today's saved list, or null (also when saving is switched off).</summary>
+    private OptionQuote? SavedOption(string tsym)
+    {
+        if (!_useCache)
+        {
+            return null;
+        }
+
+        lock (_cacheLock)
+        {
+            if (_saved is null)
+            {
+                _saved = ContractCache.TryLoad<OptionQuote>(_cacheName) ?? new List<OptionQuote>();
+                if (_saved.Count > 0)
+                {
+                    Console.WriteLine($"Shoonya: using today's saved contract list ({_saved.Count} option(s)) from {ContractCache.PathFor(_cacheName)}; options not in it are looked up on Shoonya.");
+                }
+            }
+
+            return _saved.FirstOrDefault(o => o.Tsym.Equals(tsym, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>Adds a freshly looked-up option to today's saved list. Never throws.</summary>
+    private void Remember(OptionQuote option)
+    {
+        if (!_useCache)
+        {
+            return;
+        }
+
+        lock (_cacheLock)
+        {
+            if (_saved is null)
+            {
+                _saved = ContractCache.TryLoad<OptionQuote>(_cacheName) ?? new List<OptionQuote>();
+            }
+
+            // The price and open interest in a chain row are live values; only the contract details are worth keeping.
+            _saved.RemoveAll(o => o.Tsym.Equals(option.Tsym, StringComparison.OrdinalIgnoreCase));
+            _saved.Add(new OptionQuote
+            {
+                Tsym = option.Tsym,
+                Strike = option.Strike,
+                Type = option.Type,
+                Token = option.Token,
+                LotSize = option.LotSize,
+                TickSize = option.TickSize,
+                Expiry = option.Expiry
+            });
+            ContractCache.Save(_cacheName, _saved);
+        }
     }
 
     private string PriceText(decimal limitPrice) =>

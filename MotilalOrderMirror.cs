@@ -84,17 +84,36 @@ internal sealed class MotilalOrderMirror : IOrderMirror
                 return null;
             }
 
-            Console.WriteLine("Motilal: loading the NSEFO scrip master (this can take a few seconds)...");
-            var loaded = await client.LoadOptionsAsync(options.Strategy.Underlying, note => Console.WriteLine($"Motilal: {note}."));
-            if (loaded is null)
+            // A list saved earlier today is used as it is: no download.
+            string underlying = options.Strategy.Underlying;
+            string cacheName = $"motilal_NSEFO_{underlying.ToUpperInvariant()}";
+            List<MotilalOption>? list = options.Strategy.UseContractCache ? ContractCache.TryLoad<MotilalOption>(cacheName) : null;
+            string expiries;
+            if (list is not null)
             {
-                Console.Error.WriteLine("Motilal setup failed: the scrip master could not be loaded, so the option contract cannot be found.");
-                return null;
+                expiries = string.Join(", ", list.Select(o => o.Expiry).Distinct().OrderBy(d => d).Take(6).Select(d => d.ToString("dd-MMM-yyyy")));
+                Console.WriteLine($"Motilal: using today's saved {underlying} contract list ({list.Count} options; nearest expiries: {expiries}) from {ContractCache.PathFor(cacheName)}; not downloading the scrip master again.");
+            }
+            else
+            {
+                Console.WriteLine("Motilal: loading the NSEFO scrip master (this can take a few seconds)...");
+                var loaded = await client.LoadOptionsAsync(underlying, note => Console.WriteLine($"Motilal: {note}."));
+                if (loaded is null)
+                {
+                    Console.Error.WriteLine("Motilal setup failed: the scrip master could not be loaded, so the option contract cannot be found.");
+                    return null;
+                }
+
+                int total;
+                (list, total) = loaded.Value;
+                expiries = string.Join(", ", list.Select(o => o.Expiry).Distinct().OrderBy(d => d).Take(6).Select(d => d.ToString("dd-MMM-yyyy")));
+                Console.WriteLine($"Motilal: scrip master loaded ({total} NSEFO rows, {list.Count} {underlying} options; nearest expiries: {expiries}).");
+                if (options.Strategy.UseContractCache)
+                {
+                    ContractCache.Save(cacheName, list);
+                }
             }
 
-            (List<MotilalOption> list, int total) = loaded.Value;
-            string expiries = string.Join(", ", list.Select(o => o.Expiry).Distinct().OrderBy(d => d).Take(6).Select(d => d.ToString("dd-MMM-yyyy")));
-            Console.WriteLine($"Motilal: scrip master loaded ({total} NSEFO rows, {list.Count} {options.Strategy.Underlying} options; nearest expiries: {expiries}).");
             return new MotilalOrderMirror(cfg, client, list, options.Strategy);
         }
         catch (Exception ex)

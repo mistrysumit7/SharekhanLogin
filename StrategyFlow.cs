@@ -188,20 +188,38 @@ internal static class StrategyFlow
     private static async Task<List<OptionContract>?> LoadContractsAsync(SharekhanApiClient api, StrategySettings s)
     {
         Console.WriteLine();
-        Console.WriteLine("Downloading the NSE F&O scrip master...");
 
-        List<OptionContract> all;
+        DateTime today = DateTime.UtcNow.AddHours(5.5).Date; // IST calendar day
+        string cacheName = $"sharekhan_FNO_{s.Underlying.ToUpperInvariant()}";
+
+        // A list saved earlier today is used as it is: no download.
+        List<OptionContract>? all = s.UseContractCache ? ContractCache.TryLoad<OptionContract>(cacheName) : null;
+        if (all is not null)
+        {
+            Console.WriteLine($"Using today's saved {s.Underlying} contract list ({all.Count} contracts) from {ContractCache.PathFor(cacheName)}; not downloading the NSE F&O scrip master again.");
+        }
+
         try
         {
-            ApiResult result = await api.GetMasterAsync(InstrumentKey.NseFno);
-            if (!result.IsSuccess)
+            if (all is null)
             {
-                string preview = result.Body.Length <= 300 ? result.Body : result.Body[..300] + "...";
-                Console.Error.WriteLine($"F&O scrip master request failed (HTTP {result.StatusCode}): {preview}");
-                return null;
-            }
+                Console.WriteLine("Downloading the NSE F&O scrip master...");
+                ApiResult result = await api.GetMasterAsync(InstrumentKey.NseFno);
+                if (!result.IsSuccess)
+                {
+                    string preview = result.Body.Length <= 300 ? result.Body : result.Body[..300] + "...";
+                    Console.Error.WriteLine($"F&O scrip master request failed (HTTP {result.StatusCode}): {preview}");
+                    return null;
+                }
 
-            all = OptionMaster.Parse(result.Body, s.Underlying);
+                all = OptionMaster.Parse(result.Body, s.Underlying);
+
+                // Only the contracts that have not expired are worth keeping for the rest of the day.
+                if (s.UseContractCache)
+                {
+                    ContractCache.Save(cacheName, all.Where(c => c.Expiry >= today).ToList());
+                }
+            }
         }
         catch (FormatException ex)
         {
@@ -219,7 +237,6 @@ internal static class StrategyFlow
             return null;
         }
 
-        DateTime today = DateTime.UtcNow.AddHours(5.5).Date; // IST calendar day
         List<OptionContract> upcoming = all.Where(c => c.Expiry >= today).ToList();
         if (upcoming.Count == 0)
         {

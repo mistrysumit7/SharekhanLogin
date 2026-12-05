@@ -18,6 +18,12 @@ namespace SharekhanLogin;
 ///   * A Zerodha failure is reported loudly but never changes the Sharekhan strategy result (unless Sharekhan orders
 ///     are switched off with PlaceSharekhanOrders = false; then the Zerodha result is the strategy result).
 /// </summary>
+/// <summary>The three things the mirror needs to know about one Zerodha option: its token, trading symbol and lot size.</summary>
+internal sealed record ZerodhaInstrument(uint InstrumentToken, string TradingSymbol, int LotSize);
+
+/// <summary>One option as saved in the contract cache (see <see cref="ContractCache"/>).</summary>
+internal sealed record ZerodhaCachedOption(string Type, decimal Strike, DateTime Expiry, uint InstrumentToken, string TradingSymbol, int LotSize);
+
 internal sealed class ZerodhaMirror : IOrderMirror
 {
     private const string NfoExchange = "NFO";
@@ -28,7 +34,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
     private readonly string _underlying;
     private readonly int _lots;
     private readonly bool _dryRun;
-    private readonly Dictionary<string, Instrument> _index;
+    private readonly Dictionary<string, ZerodhaInstrument> _index;
 
     // What this run has opened on Zerodha and not yet closed.
     private string? _openSymbol;
@@ -40,7 +46,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
 
     private ZerodhaMirror(
         Kite kite, ZerodhaSettings settings, string underlying, int lots, bool dryRun,
-        Dictionary<string, Instrument> index, string accessToken)
+        Dictionary<string, ZerodhaInstrument> index, string accessToken)
     {
         _kite = kite;
         _settings = settings;
@@ -126,11 +132,8 @@ internal sealed class ZerodhaMirror : IOrderMirror
                 activeToken = token;
             }
 
-            Console.WriteLine("Zerodha: downloading the NFO instruments list...");
-            List<Instrument> all = await Task.Run(() => kite.GetInstruments(NfoExchange));
-
             string underlying = options.Strategy.Underlying;
-            Dictionary<string, Instrument> index = BuildIndex(all, underlying);
+            Dictionary<string, ZerodhaInstrument> index = await LoadIndexAsync(kite, underlying, options.Strategy.UseContractCache);
             if (index.Count == 0)
             {
                 Console.Error.WriteLine($"Zerodha: no {underlying} option contracts found in the NFO instruments list.");
@@ -186,7 +189,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
             return false;
         }
 
-        Instrument? instrument = Find(contract);
+        ZerodhaInstrument? instrument = Find(contract);
         if (instrument is null)
         {
             Console.Error.WriteLine(
@@ -195,8 +198,8 @@ internal sealed class ZerodhaMirror : IOrderMirror
             return false;
         }
 
-        string symbol = instrument.Value.TradingSymbol;
-        int quantity = _lots * Convert.ToInt32(instrument.Value.LotSize);
+        string symbol = instrument.TradingSymbol;
+        int quantity = _lots * instrument.LotSize;
         Console.WriteLine($"Zerodha: {verb} {symbol} x {quantity} ({_lots} lot(s), {PriceText(limitPrice)}).");
 
         if (_dryRun)
@@ -212,7 +215,7 @@ internal sealed class ZerodhaMirror : IOrderMirror
         _openSymbol = symbol;
         _openedShort = !buy;
         _openQuantity = quantity;
-        _openLotSize = Convert.ToInt32(instrument.Value.LotSize);
+        _openLotSize = instrument.LotSize;
         _closedOut = false;
         return true;
     }
@@ -340,12 +343,47 @@ internal sealed class ZerodhaMirror : IOrderMirror
         _closedOut = true;
     }
 
-    private Instrument? Find(OptionContract contract) =>
+    private ZerodhaInstrument? Find(OptionContract contract) =>
         _index.GetValueOrDefault(Key(_underlying, contract.Type, contract.Strike, contract.Expiry));
 
-    private static Dictionary<string, Instrument> BuildIndex(List<Instrument> all, string underlying)
+    /// <summary>
+    /// The options of <paramref name="underlying"/> by (type, strike, expiry): from today's saved list when there is one,
+    /// otherwise from the NFO instruments list downloaded from Zerodha (which is then saved for the rest of the day).
+    /// </summary>
+    internal static async Task<Dictionary<string, ZerodhaInstrument>> LoadIndexAsync(Kite kite, string underlying, bool useCache)
     {
-        var index = new Dictionary<string, Instrument>();
+        string cacheName = $"zerodha_NFO_{underlying.ToUpperInvariant()}";
+        List<ZerodhaCachedOption>? options = useCache ? ContractCache.TryLoad<ZerodhaCachedOption>(cacheName) : null;
+
+        if (options is not null)
+        {
+            Console.WriteLine($"Zerodha: using today's saved {underlying} contract list ({options.Count} options) from {ContractCache.PathFor(cacheName)}; not downloading the NFO instruments again.");
+        }
+        else
+        {
+            Console.WriteLine("Zerodha: downloading the NFO instruments list...");
+            List<Instrument> all = await Task.Run(() => kite.GetInstruments(NfoExchange));
+            options = OptionsOf(all, underlying);
+            if (useCache)
+            {
+                ContractCache.Save(cacheName, options);
+            }
+        }
+
+        var index = new Dictionary<string, ZerodhaInstrument>();
+        foreach (ZerodhaCachedOption option in options)
+        {
+            index.TryAdd(
+                Key(underlying, option.Type, option.Strike, option.Expiry),
+                new ZerodhaInstrument(option.InstrumentToken, option.TradingSymbol, option.LotSize));
+        }
+
+        return index;
+    }
+
+    private static List<ZerodhaCachedOption> OptionsOf(List<Instrument> all, string underlying)
+    {
+        var options = new List<ZerodhaCachedOption>();
 
         foreach (Instrument instrument in all)
         {
@@ -366,10 +404,16 @@ internal sealed class ZerodhaMirror : IOrderMirror
                 continue;
             }
 
-            index.TryAdd(Key(underlying, type, Convert.ToDecimal(instrument.Strike), expiry.Value), instrument);
+            options.Add(new ZerodhaCachedOption(
+                type,
+                Convert.ToDecimal(instrument.Strike),
+                expiry.Value,
+                Convert.ToUInt32(instrument.InstrumentToken),
+                instrument.TradingSymbol,
+                Convert.ToInt32(instrument.LotSize)));
         }
 
-        return index;
+        return options;
     }
 
     private static string Key(string underlying, string type, decimal strike, DateTime expiry) =>

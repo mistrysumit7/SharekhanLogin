@@ -15,7 +15,7 @@ namespace SharekhanLogin;
 public sealed class MotilalConfig
 {
     /// <summary>Opt-in. When true, every Sharekhan buy/sell is repeated in the Motilal Oswal account.</summary>
-    public bool Enabled { get; set; } = true;
+    public bool Enabled { get; set; } = false;
 
     /// <summary>When true the Motilal order is only printed, never sent (the strategy's own DryRun also applies).</summary>
     public bool DryRun { get; set; } = false;
