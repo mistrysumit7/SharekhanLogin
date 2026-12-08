@@ -91,7 +91,7 @@ namespace SharekhanLogin.Mirroring
     public class ShoonyaConfig
     {
         /// <summary>Opt-in. When false (the default) nothing is sent to Shoonya.</summary>
-        public bool Enabled { get; set; } = false;
+        public bool Enabled { get; set; } = true;
 
         // --- login ---
         public string ClientId { get; set; } = "FN144750_U";      // your Shoonya API Client Id (env: SHOONYA_CLIENT_ID)
@@ -123,7 +123,7 @@ namespace SharekhanLogin.Mirroring
         /// <summary>NRML (carry forward) or MIS (intraday, auto square-off by the broker). Same meaning as Zerodha:Product.</summary>
         public string Product { get; set; } = "NRML";
         /// <summary>Lots to trade on Shoonya. Null means the same number of lots as the Sharekhan strategy.</summary>
-        public int? Lots { get; set; }
+        public int? Lots { get; set; } = 2;
         /// <summary>Print the Shoonya order instead of sending it. The strategy's own DryRun also forces this on.</summary>
         public bool DryRun { get; set; } = false;
 

@@ -80,13 +80,14 @@ internal static class StrategyFlow
         string closeVerb = s.ShortSell ? "buy back" : "sell";
         string beyond = s.ShortSell ? "above the lowest" : "below the highest";
         string never = s.ShortSell ? "never moves up, never above" : "never moves down, never below";
+        string moved = s.ShortSell ? "fallen below" : "risen above";
         if (s.TrailingStop)
         {
             int trailing = s.Lots - s.TargetLots;
             if (trailing > 0)
             {
                 Console.WriteLine($"  Exit   : {closeVerb} {s.TargetLots} of {s.Lots} lot(s) at {s.TargetLevel}; the other {trailing} have no target and exit at the trailing stop");
-                Console.WriteLine($"  Stop   : {s.StopLevel} for all lots from the entry. After {s.TargetLevel} is reached it trails {s.EffectiveTrailPoints} {beyond} price for the remaining lots ({never} {s.StopLevel})");
+                Console.WriteLine($"  Stop   : {s.StopLevel} for all lots from the entry. After {s.TargetLevel} is reached the remaining lots use a trailing stop: {s.TrailingInitialPercent}% {beyond} price, plus {s.TrailingStepPercent}% for every {s.TrailingIntervalPoints} points the price has {moved} {s.EntryLevel}, up to {s.TrailingMaxPercent}% ({never} {s.StopLevel})");
             }
             else
             {
@@ -306,7 +307,7 @@ internal static class StrategyFlow
             var stream = tickFeed is null
                 ? new SharekhanStreamClient(options, accessToken)
                 : new SharekhanStreamClient(options, accessToken)
-                    { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
 
             using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(scanCts.Token);
             try
@@ -557,7 +558,7 @@ internal static class StrategyFlow
             var client = tickFeed is null
                 ? new SharekhanStreamClient(options, accessToken)
                 : new SharekhanStreamClient(options, accessToken)
-                    { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
+                { MaxReconnectAttempts = options.Zerodha.FeedSwitchAfterFailures };
 
             return client.RunAsync(keys, Feed, OnMessage, OnStatus, token);
         }
@@ -783,7 +784,7 @@ internal static class StrategyFlow
                     && engine.IsTighter(engine.CurrentStop, stopBefore))
                 {
                     Console.WriteLine(
-                        $">>> TRAIL: {(shortSell ? "lowest" : "highest")} {engine.BestPrice}, stop {(shortSell ? "lowered" : "raised")} {stopBefore} -> {engine.CurrentStop}.");
+                        $">>> TRAIL: {(shortSell ? "lowest" : "highest")} {engine.BestPrice} ({engine.TrailingSteps} step(s), {engine.TrailingPercent}%), stop {(shortSell ? "lowered" : "raised")} {stopBefore} -> {engine.CurrentStop}.");
                 }
 
                 switch (decision)
@@ -813,7 +814,7 @@ internal static class StrategyFlow
                     case Decision.ExitTargetPart:
                         Console.WriteLine(
                             $">>> TARGET: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, target {s.TargetLevel} reached. " +
-                            $"{(shortSell ? "Buying back" : "Selling")} {s.TargetLots} of {s.Lots} lot(s); the other {s.Lots - s.TargetLots} stay open and the trailing stop starts now at {engine.TrailingStopLevel}.");
+                            $"{(shortSell ? "Buying back" : "Selling")} {s.TargetLots} of {s.Lots} lot(s); the other {s.Lots - s.TargetLots} stay open and the trailing stop starts now at {engine.TrailingStopLevel} ({(shortSell ? "lowest" : "highest")} {engine.BestPrice}, trailing {engine.TrailingPercent}%).");
                         if (await orders.PlaceAsync(shortSell, false, contract, s.TargetLevel, ExitPart.Target))
                         {
                             engine.TargetPartPlaced();
@@ -835,7 +836,7 @@ internal static class StrategyFlow
                         string why = decision == Decision.ExitTarget
                             ? $"target {s.TargetLevel} reached"
                             : engine.TrailingActive && engine.IsTighter(stopLevel, s.StopLevel)
-                                ? $"trailing stop {stopLevel} hit ({(shortSell ? "lowest" : "highest")} {engine.BestPrice})"
+                                ? $"trailing stop {stopLevel} hit ({(shortSell ? "lowest" : "highest")} {engine.BestPrice}, {engine.TrailingPercent}%)"
                                 : $"stop {s.StopLevel} hit";
                         Console.WriteLine($">>> EXIT: {contract.TradingSymbol}  {contract.Strike}  {contract.Type} at {ltp}, {why}. {(shortSell ? "Buying back" : "Selling")}{(engine.TargetBooked ? " the remaining lot(s)" : "")}.");
                         // Limit price reference: the target price for a target exit. For a stop exit of a bought position the fixed

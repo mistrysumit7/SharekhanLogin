@@ -29,11 +29,13 @@ internal enum Decision
 ///   InPosition - sell at or above TargetPrice, or at or below the stop, whichever happens first.
 ///                The stop is StopPrice and it is ALWAYS active, from the moment of the entry.
 ///                With TrailingStop and 2+ lots, the target sells only half of the lots; the engine then stays in position and
-///                the stop starts trailing for the rest: it becomes highest price seen - trail points (never below StopPrice,
-///                never moving down). Before the target the stop is just StopPrice, with or without TrailingStop.
+///                the stop starts trailing for the rest: a percentage below the highest price seen, which starts at
+///                TrailingInitialPercent and grows by TrailingStepPercent for every TrailingIntervalPoints the price has risen
+///                above the entry price, up to TrailingMaxPercent (never below StopPrice, never moving down). Before the target
+///                the stop is just StopPrice, with or without TrailingStop.
 /// With ShortSell on, everything is mirrored with the Short* settings: the entry SELLS (when the price falls down through
 /// ShortEntryPrice, or rises up to it with ShortEntryOnRise), the target is BELOW the entry and buys back, the stop is ABOVE it
-/// and always active, and the trailing stop (after the target) sits trail points above the lowest price, never moving up.
+/// and always active, and the trailing stop (after the target) sits a percentage above the lowest price, never moving up.
 /// Only one position is ever taken; once one option triggers, the other is ignored.
 /// </summary>
 internal sealed class StrategyEngine
@@ -44,6 +46,7 @@ internal sealed class StrategyEngine
     private readonly Dictionary<string, decimal> _last;
     private int _exitAttempts;
     private decimal _best;
+    private decimal? _trail; // the trailing stop reached so far; it only ever moves in its protective direction
     private bool _targetBooked;
 
     /// <param name="startPrices">Scrip code to the price seen during the scan (the starting point for "crossing").</param>
@@ -71,14 +74,61 @@ internal sealed class StrategyEngine
     /// <summary>True once the trailing stop is on: TrailingStop is enabled and the target lots have been closed.</summary>
     public bool TrailingActive => _settings.TrailingStop && _targetBooked;
 
+    /// <summary>How many TrailingIntervalPoints the best price has moved in the favourable direction beyond the entry price.</summary>
+    public int TrailingSteps => StepsFor(_best);
+
     /// <summary>
-    /// Where the trailing stop sits (or would sit once it starts): trail points beyond the best price, never past the fixed
-    /// stop. Normally the highest price minus the trail points, never below StopPrice; when short selling the lowest price
-    /// plus the trail points, never above ShortStopPrice. Only meaningful with TrailingStop on.
+    /// The trailing percentage now: TrailingInitialPercent plus TrailingStepPercent for each step, never above TrailingMaxPercent.
     /// </summary>
-    public decimal TrailingStopLevel => Short
-        ? Math.Min(_settings.StopLevel, _best + _settings.EffectiveTrailPoints)
-        : Math.Max(_settings.StopLevel, _best - _settings.EffectiveTrailPoints);
+    public decimal TrailingPercent => PercentFor(_best);
+
+    /// <summary>
+    /// Where the trailing stop sits (or would sit once it starts). Normally the highest price less the trailing percentage;
+    /// when short selling the lowest price plus the trailing percentage. It never moves back (the percentage grows in steps,
+    /// so the plain calculation can dip when it steps up; the stop then stays where it was) and never goes past the fixed
+    /// stop (below StopPrice, or above ShortStopPrice). Only meaningful with TrailingStop on.
+    /// </summary>
+    public decimal TrailingStopLevel
+    {
+        get
+        {
+            decimal level = _trail ?? RawTrail(_best);
+            return Short ? Math.Min(_settings.StopLevel, level) : Math.Max(_settings.StopLevel, level);
+        }
+    }
+
+    private int StepsFor(decimal best)
+    {
+        if (best <= 0)
+        {
+            return 0; // no price recorded yet (before the entry)
+        }
+
+        decimal move = Short ? _settings.EntryLevel - best : best - _settings.EntryLevel;
+        return move > 0 ? (int)Math.Floor(move / _settings.TrailingIntervalPoints) : 0;
+    }
+
+    private decimal PercentFor(decimal best) =>
+        Math.Min(_settings.TrailingInitialPercent + StepsFor(best) * _settings.TrailingStepPercent, _settings.TrailingMaxPercent);
+
+    /// <summary>The stop for a best price by the plain formula, to 2 decimals: best x (1 - percent), or best x (1 + percent) when short.</summary>
+    private decimal RawTrail(decimal best)
+    {
+        decimal fraction = PercentFor(best) / 100m;
+        return Math.Round(Short ? best * (1m + fraction) : best * (1m - fraction), 2, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>Called whenever the best price changes: moves the trailing stop forward, never back.</summary>
+    private void UpdateTrail()
+    {
+        if (!_settings.TrailingStop)
+        {
+            return;
+        }
+
+        decimal raw = RawTrail(_best);
+        _trail = _trail is null ? raw : Short ? Math.Min(_trail.Value, raw) : Math.Max(_trail.Value, raw);
+    }
 
     /// <summary>
     /// The level at which the position is closed by the stop: the fixed stop itself until the target is reached (or always,
@@ -106,6 +156,7 @@ internal sealed class StrategyEngine
                 {
                     State = StrategyState.Entering;
                     _best = ltp;
+                    UpdateTrail();
                     return Decision.Enter;
                 }
 
@@ -120,6 +171,7 @@ internal sealed class StrategyEngine
                 if (Short ? ltp < _best : ltp > _best)
                 {
                     _best = ltp;
+                    UpdateTrail();
                 }
 
                 if (!_targetBooked && (Short ? ltp <= _settings.TargetLevel : ltp >= _settings.TargetLevel))

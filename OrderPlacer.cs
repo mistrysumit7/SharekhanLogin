@@ -10,6 +10,11 @@ namespace SharekhanLogin;
 /// Every order Sharekhan accepts is repeated by each <see cref="IOrderMirror"/> (Zerodha, Shoonya, Motilal), all at once.
 /// When short selling, the opening order is a SELL and the closing orders are BUYs; the lot arithmetic is the same.
 /// With PlaceSharekhanOrders = false nothing is sent to Sharekhan and the mirrors' orders are the only ones.
+///
+/// Safety rule: a closing order (a SELL of a bought position, a BUY-back of a short one) is only sent after Sharekhan's
+/// positions show the matching open position (long for a SELL, short for a BUY-back), and only for the quantity held. If there
+/// is none, or the positions cannot be read, nothing is sent to Sharekhan, so a sudden price move can never open a position in
+/// the opposite direction by accident. The mirrors apply the same rule to their own accounts.
 /// </summary>
 internal sealed class OrderPlacer
 {
@@ -24,6 +29,10 @@ internal sealed class OrderPlacer
     private readonly string _customerId;
     private readonly IReadOnlyList<IOrderMirror> _mirrors;
     private int _lotsClosed; // lots already closed at the target (trailing stop mode), so the final closing order only closes the rest
+    private bool _closedOnSharekhan;  // a closing order was accepted by Sharekhan, so finding nothing left to close is expected
+    private bool _targetMirrored;     // the mirrors have been told to close the target lots (this must happen only once)
+
+    private enum CloseCheck { Send, NothingHeld, Unverified, AlreadyClosed }
 
     public OrderPlacer(
         SharekhanApiClient api, StrategySettings settings, string customerId, IReadOnlyList<IOrderMirror>? mirrors = null)
@@ -70,7 +79,28 @@ internal sealed class OrderPlacer
         int lots = opening ? _settings.Lots
             : part == ExitPart.Target ? _settings.TargetLots
             : _settings.Lots - _lotsClosed;
-        Dictionary<string, object> body = Build(buy, contract, ltp, lots * _settings.LotSize);
+        int quantity = lots * _settings.LotSize;
+
+        // A closing order needs the matching open position (a dry run sends nothing, so there is nothing to verify).
+        if (!opening && !_settings.DryRun)
+        {
+            (CloseCheck check, int allowed) = await CheckBeforeClosingAsync(buy, contract, quantity);
+            if (check != CloseCheck.Send)
+            {
+                // Nothing goes to Sharekhan. The mirrors check their own accounts before they close, so they still close
+                // whatever they hold.
+                if (_mirrors.Count > 0)
+                {
+                    await MirrorClosingAsync(buy, contract, ltp, part);
+                }
+
+                return check == CloseCheck.AlreadyClosed;
+            }
+
+            quantity = allowed;
+        }
+
+        Dictionary<string, object> body = Build(buy, contract, ltp, quantity);
         bool accepted;
 
         if (_settings.DryRun)
@@ -102,12 +132,134 @@ internal sealed class OrderPlacer
 
         // Mirror only what Sharekhan accepted, so the other accounts never get a trade Sharekhan did not take. The
         // mirrors report their own failures and never throw, so they cannot change the result returned to the strategy.
+        if (accepted && !opening)
+        {
+            _closedOnSharekhan = true;
+        }
+
         if (accepted && _mirrors.Count > 0)
         {
-            await MirrorAllAsync(buy, opening, contract, LimitPrice(buy, ltp), part);
+            if (opening)
+            {
+                await MirrorAllAsync(buy, true, contract, LimitPrice(buy, ltp), part);
+            }
+            else
+            {
+                await MirrorClosingAsync(buy, contract, ltp, part);
+            }
         }
 
         return accepted;
+    }
+
+    /// <summary>
+    /// Tells the mirrors to close. The target lots must reach them only once even if the strategy retries the target exit
+    /// (for instance because Sharekhan had nothing to close at first), or a retry would sell more than the target lots there.
+    /// </summary>
+    private async Task MirrorClosingAsync(bool buy, OptionContract contract, decimal ltp, ExitPart part)
+    {
+        if (part == ExitPart.Target)
+        {
+            if (_targetMirrored)
+            {
+                return;
+            }
+
+            _targetMirrored = true;
+        }
+
+        await MirrorAllAsync(buy, false, contract, LimitPrice(buy, ltp), part);
+    }
+
+    /// <summary>
+    /// The safety check for a closing order. <paramref name="buy"/> is the side of the closing order: a BUY closes a short
+    /// position, a SELL closes a bought one. Returns Send with the quantity to close (what is held, at most
+    /// <paramref name="wanted"/>), or the reason nothing should be sent.
+    /// </summary>
+    private async Task<(CloseCheck Check, int Quantity)> CheckBeforeClosingAsync(bool buy, OptionContract contract, int wanted)
+    {
+        string verb = buy ? "BUY" : "SELL";
+        string kind = buy ? "short" : "long";
+        string name = contract.TradingSymbol;
+
+        SharekhanNet net = await ReadNetAsync(contract);
+        if (!net.Readable)
+        {
+            Console.Error.WriteLine(
+                $"SHAREKHAN {verb} NOT SENT: could not verify the open {kind} position in {name} ({net.Detail}). " +
+                "Check your Sharekhan positions and square off manually NOW if needed.");
+            return (CloseCheck.Unverified, 0);
+        }
+
+        decimal units = _settings.SharekhanPositionInLots ? net.NetUnits * _settings.LotSize : net.NetUnits;
+        decimal held = buy ? -units : units; // a short position shows as a negative net quantity
+        if (held <= 0)
+        {
+            if (_closedOnSharekhan)
+            {
+                Console.WriteLine($"Sharekhan: this run's position is already {(buy ? "bought back" : "sold")} in full; nothing more to {(buy ? "buy back" : "sell")}.");
+                return (CloseCheck.AlreadyClosed, 0);
+            }
+
+            Console.Error.WriteLine(
+                $"SHAREKHAN {verb} NOT SENT: no open {kind} position in {name} (net {units:0.##}; {net.Detail}), so there is nothing to " +
+                $"{(buy ? "buy back" : "sell")} and sending it would open a {(buy ? "long" : "short")} position by accident. " +
+                "If the entry order is still unfilled, cancel it in your Sharekhan order book.");
+            return (CloseCheck.NothingHeld, 0);
+        }
+
+        int lotSize = _settings.LotSize;
+        int heldUnits = (int)(held / lotSize) * lotSize; // whole lots only
+        if (heldUnits < lotSize)
+        {
+            Console.Error.WriteLine(
+                $"SHAREKHAN {verb} NOT SENT: the positions show {held:0.##} in {name}, which is less than one lot ({lotSize}). " +
+                "If your account reports positions in lots, set SharekhanPositionInLots to true. " +
+                "Check your Sharekhan positions and square off manually NOW if needed.");
+            return (CloseCheck.Unverified, 0);
+        }
+
+        int quantity = Math.Min(heldUnits, wanted);
+        Console.WriteLine(
+            $"Sharekhan: open {kind} position confirmed in {name}: {heldUnits} held, closing {quantity}" +
+            (quantity < wanted ? $" (asked for {wanted})." : "."));
+        return (CloseCheck.Send, quantity);
+    }
+
+    /// <summary>Reads Sharekhan's positions (retried briefly, since a hiccup must not decide whether an exit is sent).</summary>
+    private async Task<SharekhanNet> ReadNetAsync(OptionContract contract)
+    {
+        string last = "no answer";
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                ApiResult result = await _api.GetPositionsAsync(_customerId);
+                if (result.IsSuccess && !ReportsError(result.Body))
+                {
+                    // A response the parser cannot understand will not get better by asking again.
+                    return SharekhanPositions.Net(result.Body, contract, _settings.Underlying);
+                }
+
+                string snippet = result.Body.Length > 140 ? result.Body[..140] + "..." : result.Body;
+                last = $"HTTP {result.StatusCode}: {snippet.ReplaceLineEndings(" ")}";
+            }
+            catch (HttpRequestException ex)
+            {
+                last = ex.Message;
+            }
+            catch (TaskCanceledException)
+            {
+                last = "the request timed out";
+            }
+
+            if (attempt < 3)
+            {
+                await Task.Delay(400);
+            }
+        }
+
+        return new SharekhanNet(false, 0, last);
     }
 
     /// <summary>Sends the order to every mirror at the same time. True if at least one of them placed it.</summary>

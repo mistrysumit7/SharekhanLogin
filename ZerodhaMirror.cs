@@ -256,24 +256,53 @@ internal sealed class ZerodhaMirror : IOrderMirror
             return true;
         }
 
-        // If the opening limit order is still resting, stop it from filling after we have decided to exit.
-        // "Already complete" is the normal case, so an error here is expected and ignored.
-        if (_openOrderId is not null)
+        //// If the opening limit order is still resting, stop it from filling after we have decided to exit.
+        //// "Already complete" is the normal case, so an error here is expected and ignored.
+        //if (_openOrderId is not null)
+        //{
+        //    string openOrderId = _openOrderId;
+        //    _openOrderId = null; // only once: a retried exit must not cancel again
+        //    try
+        //    {
+        //        await Task.Run(() => _kite.CancelOrder(openOrderId));
+        //        Console.WriteLine($"Zerodha: cancelled the unfilled part of the {opened} order.");
+        //    }
+        //    catch (Exception)
+        //    {
+        //        // Already filled (or rejected); nothing to cancel.
+        //    }
+        //}
+
+        // The positions are what stop a closing order from opening a position the other way, so a hiccup is retried briefly
+        // and, if they still cannot be read, nothing is sent.
+        PositionResponse positions = default;
+        bool positionsRead = false;
+        string readError = "";
+        for (int attempt = 1; attempt <= 3 && !positionsRead; attempt++)
         {
-            string openOrderId = _openOrderId;
-            _openOrderId = null; // only once: a retried exit must not cancel again
             try
             {
-                await Task.Run(() => _kite.CancelOrder(openOrderId));
-                Console.WriteLine($"Zerodha: cancelled the unfilled part of the {opened} order.");
+                positions = await Task.Run(() => _kite.GetPositions());
+                positionsRead = true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Already filled (or rejected); nothing to cancel.
+                readError = ex.Message;
+                if (attempt < 3)
+                {
+                    await Task.Delay(400);
+                }
             }
         }
 
-        var positions = await Task.Run(() => _kite.GetPositions());
+        if (!positionsRead)
+        {
+            Console.Error.WriteLine(
+                $"ZERODHA {verb} NOT SENT: the positions could not be read ({readError}), so the quantity held in {symbol} is unknown. " +
+                "Check your Zerodha positions and square off manually NOW if needed.");
+            return false;
+        }
+
         int net = positions.Net
             .Where(p => p.TradingSymbol == symbol &&
                         p.Exchange == NfoExchange &&
